@@ -35,7 +35,8 @@ export interface SearchRequest {
   fusion?: Fusion; // default "weighted"; α only applies to weighted
   synonyms?: boolean; // default true → text_syn_sparse, else text_sparse
   groupByBrand?: boolean; // → groupingField "store", groupSize 1
-  boost?: Boost | null; // → decay reranker
+  boost?: Boost | null; // → decay reranker (removed from the UI in favour of `campaign`)
+  campaign?: number | null; // campaign weight: null/absent = Off, 1 = tag only, >1 boosts (search mode only)
 }
 
 // Result of natural-language query understanding on the proxy.
@@ -78,6 +79,9 @@ export interface SearchDebug {
   groupBy?: string;
   ranker?: string; // human-readable ranker: WeightedRanker(...) / RRFRanker(60) / FunctionScore(...)
   sparseField?: "text_sparse" | "text_syn_sparse";
+  campaign?: { name: string; weight: number; boosted: boolean; onPage: number; pageSize: number }; // search mode, campaign not Off
+  groupingDropped?: boolean; // One-per-brand was requested but dropped: the server refuses boost + group_by
+  candidates?: number; // rows fetched from offset 0 when the proxy slices the page itself
   indexType?: string; // vector index type from indexes/describe
   pymilvusQuery?: string; // the effective pymilvus call equivalent to the REST request issued
   count: number;
@@ -89,6 +93,9 @@ export interface SearchResponse {
   total?: number;
   mode: "search" | "browse" | "similar";
   parsed?: ParsedQuery;
+  // Search mode: brand/category values ranked over the search's own top `depth` rows — values
+  // only, no counts (a count of 100 results is not a catalogue total). Absent on deep pages.
+  facets?: { brands: string[]; categories: string[]; depth: number };
   debug?: SearchDebug;
 }
 

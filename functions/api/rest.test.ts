@@ -4,7 +4,8 @@
 import { describe, it, expect } from "vitest";
 import {
   CAPS,
-  decayParam,
+  boostFunction,
+  effectiveGrouping,
   facetGroupByParam,
   facetOrderByParam,
   groupParam,
@@ -13,9 +14,8 @@ import {
   orderByParam,
   pyOrderBy,
   pyRanker,
+  rankerParam,
 } from "./rest";
-
-const NOW = new Date("2026-09-03T15:42:00Z");
 
 describe("nativeOrderByFields", () => {
   it("pushes price_asc down on browse (entities/query, a whole-set sort)", () => {
@@ -71,44 +71,80 @@ describe("groupParam", () => {
   });
 });
 
-describe("decayParam", () => {
-  it("is empty for no boost", () => {
-    expect(decayParam(null, NOW)).toEqual({});
-  });
-  it("is empty for newest (TIMESTAMPTZ decay input rejected)", () => {
-    expect(decayParam("newest", NOW)).toEqual({});
-  });
-  it("carries the verified functionScore/Rerank shape for cheaper", () => {
-    const p = decayParam("cheaper", NOW) as any;
-    expect(p.functionScore.functions[0].type).toBe("Rerank");
-    expect(p.functionScore.functions[0].inputFieldNames).toEqual(["price"]);
-    expect(p.functionScore.functions[0].params.reranker).toBe("decay");
-  });
-});
-
 describe("highlighterParam", () => {
   it("is always empty — no highlighter field exists on this build", () => {
     expect(highlighterParam(true)).toEqual({});
   });
 });
 
+const W = { reranker: "weighted", weights: [0.6, 0.4], norm_score: true };
+describe("rankerParam", () => {
+  it("single field, no campaign: nothing", () =>
+    expect(rankerParam({ mode: "search", hybrid: false, fusion: "weighted", alpha: 1, campaign: null })).toEqual({}));
+  it("single field, ×1.0 tags only: nothing", () =>
+    expect(rankerParam({ mode: "search", hybrid: false, fusion: "weighted", alpha: 0, campaign: 1 })).toEqual({}));
+  it("single field ×1.2: functionScore [boost]", () =>
+    expect(rankerParam({ mode: "search", hybrid: false, fusion: "weighted", alpha: 1, campaign: 1.2 })).toEqual({
+      functionScore: { functions: [boostFunction(1.2)] },
+    }));
+  it("weighted hybrid, no campaign: the legacy rerank field", () =>
+    expect(rankerParam({ mode: "search", hybrid: true, fusion: "weighted", alpha: 0.6, campaign: null })).toEqual({
+      rerank: { strategy: "weighted", params: { weights: [0.6, 0.4], norm_score: true } },
+    }));
+  it("weighted hybrid ×1.2: fusion + boost in functionScore, and no rerank", () => {
+    const p = rankerParam({ mode: "search", hybrid: true, fusion: "weighted", alpha: 0.6, campaign: 1.2 }) as any;
+    expect(p.rerank).toBeUndefined();
+    expect(p.functionScore.functions[0].params).toEqual(W);
+    expect(p.functionScore.functions[1]).toEqual(boostFunction(1.2));
+  });
+  it("rrf hybrid ×1.5: [rrf k=60, boost]", () => {
+    const p = rankerParam({ mode: "search", hybrid: true, fusion: "rrf", alpha: 0.6, campaign: 1.5 }) as any;
+    expect(p.rerank).toBeUndefined();
+    expect(p.functionScore.functions[0].params).toEqual({ reranker: "rrf", k: 60 });
+    expect(p.functionScore.functions[1]).toEqual(boostFunction(1.5));
+  });
+  it("campaign is ignored outside search mode", () =>
+    expect(rankerParam({ mode: "browse", hybrid: false, fusion: "weighted", alpha: 1, campaign: 1.5 })).toEqual({}));
+});
+
+describe("boostFunction", () => {
+  it("is the verified boost shape: type Rerank, reranker boost, the campaign filter, the weight", () => {
+    const f = boostFunction(1.2) as any;
+    expect(f.type).toBe("Rerank");
+    expect(f.params.reranker).toBe("boost");
+    expect(f.params.weight).toBe(1.2);
+    expect(f.params.filter).toMatch(/^store in \["HP", /);
+  });
+});
+
+describe("effectiveGrouping", () => {
+  it("drops grouping when the campaign boosts (server refuses boost + group_by)", () =>
+    expect(effectiveGrouping(true, 1.2)).toEqual({ group: false, dropped: true }));
+  it("keeps grouping with a tag-only campaign", () =>
+    expect(effectiveGrouping(true, 1)).toEqual({ group: true, dropped: false }));
+  it("no grouping requested: nothing dropped", () =>
+    expect(effectiveGrouping(false, 1.5)).toEqual({ group: false, dropped: false }));
+});
+
 describe("pyRanker", () => {
-  it("renders a weighted ranker for hybrid weighted fusion", () => {
-    expect(pyRanker({ fusion: "weighted", alpha: 0.6, boost: null, hybrid: true }, NOW)).toContain(
-      "WeightedRanker(0.6, 0.4",
-    );
+  it("renders fusion + boost as one FunctionScore", () => {
+    const s = pyRanker({ mode: "search", hybrid: true, fusion: "weighted", alpha: 0.6, campaign: 1.2 })!;
+    expect(s).toMatch(/^FunctionScore\(/);
+    expect(s).toContain('"reranker": "weighted"');
+    expect(s).toContain('"reranker": "boost"');
+    expect(s).toContain('"weight": 1.2');
   });
-  it("renders RRFRanker(60) for hybrid rrf fusion", () => {
-    expect(pyRanker({ fusion: "rrf", alpha: 0.6, boost: null, hybrid: true }, NOW)).toBe("RRFRanker(60)");
+  it("renders a single-field boost as FunctionScore([boost])", () => {
+    const s = pyRanker({ mode: "search", hybrid: false, fusion: "weighted", alpha: 1, campaign: 1.5 })!;
+    expect(s).toMatch(/^FunctionScore\(/);
+    expect(s).not.toContain('"reranker": "weighted"');
   });
-  it("renders a FunctionScore for a single-field boost", () => {
-    expect(
-      pyRanker({ fusion: "weighted", alpha: 1, boost: "cheaper", hybrid: false }, NOW),
-    ).toMatch(/^FunctionScore\(/);
+  it("keeps WeightedRanker / RRFRanker(60) without a campaign", () => {
+    expect(pyRanker({ mode: "search", hybrid: true, fusion: "rrf", alpha: 0.6, campaign: null })).toBe("RRFRanker(60)");
+    expect(pyRanker({ mode: "search", hybrid: true, fusion: "weighted", alpha: 0.6, campaign: 1 })).toContain("WeightedRanker(0.6, 0.4");
   });
-  it("is null when neither a fusion ranker nor a boost applies", () => {
-    expect(pyRanker({ fusion: "weighted", alpha: 1, boost: null, hybrid: false }, NOW)).toBeNull();
-  });
+  it("is null for single-field with no boost", () =>
+    expect(pyRanker({ mode: "search", hybrid: false, fusion: "weighted", alpha: 1, campaign: 1 })).toBeNull());
 });
 
 describe("pyOrderBy", () => {
