@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { countFacets, rowCategories, topBuckets } from "./facetCounts";
+import { countFacets, rankedFacetValues, rowCategories, topBuckets } from "./facetCounts";
 
 describe("topBuckets", () => {
   // The brand half of /api/facets ranks server-returned GROUP BY buckets here, because
@@ -72,5 +72,16 @@ describe("countFacets", () => {
 
   it("returns empty lists for no rows", () => {
     expect(countFacets([], { topBrands: 5, topCategories: 5 })).toEqual({ brands: [], categories: [] });
+  });
+});
+
+describe("rankedFacetValues", () => {
+  const rows = [
+    { store: "Sony", categories: ["Headphones", "Audio"] },
+    { store: "JBL", categories: ["Audio"] },
+    { store: "Bose", categories: ["Headphones"] }, // past depth 2: must not count
+  ];
+  it("tallies only the first `depth` rows, ranked by count with ties alphabetical, as plain values", () => {
+    expect(rankedFacetValues(rows, 2)).toEqual({ brands: ["JBL", "Sony"], categories: ["Audio", "Headphones"] });
   });
 });

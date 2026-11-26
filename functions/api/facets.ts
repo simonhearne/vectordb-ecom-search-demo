@@ -28,14 +28,12 @@
  */
 import type { FacetBucket, FacetsRequest, FacetsResponse, Filters } from "../../src/lib/types";
 import { compileFilter, dateCutoffIso, esc } from "../../src/lib/filter";
-import { countFacets, topBuckets, type FacetRow } from "../../src/lib/facetCounts";
+import { TOP_BRANDS, TOP_CATEGORIES, countFacets, topBuckets, type FacetRow } from "../../src/lib/facetCounts";
 import { CAPS, facetGroupByParam, facetOrderByParam } from "./rest";
 
 const COLLECTION = "amazon_reviews_v3";
 const CACHE_TTL = 86400;
 const CACHE_KEY_BASE = "https://cache.vdb-ecom/api/facets";
-const TOP_BRANDS = 40;
-const TOP_CATEGORIES = 60;
 // `limit + offset <= 16384` on this cluster; we page by key instead of offset so each page
 // can be the full window. Two pages = 32,768 rows before category counts go approximate.
 const ROW_CAP = CAPS.aggregationBucketWindow;
@@ -104,9 +102,10 @@ const andClause = (filter: string, clause: string): string => (filter ? `(${filt
  * the key-paging rule lives in one place.
  *
  * `groupBy: true` turns the walk into a GROUP BY over that same `key`. The group key is
- * `key` and nothing else, by construction: an ORDER BY narrower than the group key returns
- * silently partial counts under truncation (CAPS.aggregationPrefixOrderExact), and these
- * queries truncate routinely. There is deliberately no way to pass a wider group key here.
+ * `key` and nothing else, by construction: before 3.0.4 an ORDER BY narrower than the group
+ * key returned silently partial counts under truncation (CAPS.aggregationPrefixOrderExact,
+ * now fixed), and these queries truncate routinely. One field ordered by itself is exact on
+ * every build, so there is still deliberately no way to pass a wider group key here.
  */
 async function pageByKey<T>(
   env: Env,
@@ -144,8 +143,8 @@ async function pageByKey<T>(
  * Per-brand counts straight from Milvus: one row per distinct `store` carrying `count(*)`
  * over the whole matching set. Ranking happens here because ORDER BY on an aggregate is
  * not supported yet (CAPS.aggregationOrderByCount) — the server can only order by the
- * bucket key, which is what the paging needs anyway, and (per
- * CAPS.aggregationPrefixOrderExact) what keeps the counts exact under truncation.
+ * bucket key, which is what the paging needs anyway, and which keeps the counts exact under
+ * truncation on every build (CAPS.aggregationPrefixOrderExact).
  */
 async function fetchBrandBuckets(env: Env, filter: string): Promise<{ brands: FacetBucket[]; exact: boolean; buckets: number }> {
   const { rows, exact } = await pageByKey(
@@ -179,9 +178,8 @@ function pyBrandBuckets(filter: string): string {
     `# brand counts: native GROUP BY. ORDER BY count(*) is not supported yet, so buckets come`,
     `# back ordered by key and the proxy ranks them — and pages by store > last, since one`,
     `# window holds ${ROW_CAP} buckets and the catalogue has ~24k distinct stores.`,
-    `# The order_by is not just for paging: a grouped query whose ORDER BY covers only part`,
-    `# of the group key returns silently PARTIAL counts once the limit truncates the bucket`,
-    `# list (milvus#52067). Ordering by the whole group key keeps every count exact.`,
+    `# Ordering by the whole group key keeps every count exact on every build (before 3.0.4 a`,
+    `# grouped query ordered by only part of its key returned partial counts — milvus#52067).`,
     `client.query(`,
     `    collection_name="${COLLECTION}",`,
     `    filter=${pyFilter(filter)},`,

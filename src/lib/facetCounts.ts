@@ -50,3 +50,18 @@ export function countFacets(
   }
   return { brands: topN(brands, opts.topBrands), categories: topN(categories, opts.topCategories) };
 }
+
+// How many values each facet list shows. Shared by /api/facets (exact counts) and the
+// search-mode tally below.
+export const TOP_BRANDS = 40;
+export const TOP_CATEGORIES = 60;
+
+/**
+ * Search-mode facets: brand and category values ranked by how often they appear in the
+ * search's own first `depth` rows (the "count the top 100" advice). Values only — a count of
+ * 100 results is not a catalogue total, so the UI shows none.
+ */
+export function rankedFacetValues(rows: FacetRow[], depth: number): { brands: string[]; categories: string[] } {
+  const { brands, categories } = countFacets(rows.slice(0, depth), { topBrands: TOP_BRANDS, topCategories: TOP_CATEGORIES });
+  return { brands: brands.map((b) => b.value), categories: categories.map((c) => c.value) };
+}
