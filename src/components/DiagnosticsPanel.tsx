@@ -116,7 +116,14 @@ export function DiagnosticsPanel({ diag }: { diag: Diagnostics }) {
             </div>
           )}
 
-          {diag.facets && (
+          {response.mode === "search" && response.facets ? (
+            <div className="mt-5">
+              <span className="eyebrow">Facet aggregation</span>
+              <p className="mt-1.5 rounded-lg bg-paper px-3 py-2.5 font-mono text-xs text-ink">
+                Facets: top {response.facets.depth} of this search · no extra Milvus call
+              </p>
+            </div>
+          ) : diag.facets && (
             <div className="mt-5">
               <span className="eyebrow">Facet aggregation · {diag.facets.zillizMs} ms</span>
               <pre className="mt-1.5 overflow-x-auto rounded-lg bg-paper px-3 py-2.5 font-mono text-xs leading-relaxed text-ink whitespace-pre">

@@ -58,6 +58,9 @@ export function App() {
   // separate from the static `facets` lists above. Feeds FilterPanel's live count/bounds
   // and the diagnostics panel's facet-aggregation section.
   const [liveFacets, setLiveFacets] = useState<FacetsResponse | null>(null);
+  // Search mode: brand/category values ranked over the search's own top 100 rows, carried
+  // on the search response — no `/api/facets` call while searching. No counts by design.
+  const [rankedFacets, setRankedFacets] = useState<{ brands: string[]; categories: string[] } | null>(null);
   const [query, setQuery] = useState(DEFAULT_QUERY); // search box text (not yet submitted)
   const [committedQuery, setCommittedQuery] = useState(DEFAULT_QUERY); // the submitted query that drives search
   const [filters, setFilters] = useState<Filters>({});
@@ -114,7 +117,14 @@ export function App() {
       return;
     }
     const q = committedQuery.trim();
-    fetchFacets({ q: embedText.current || q || undefined, filters })
+    if (q !== "") {
+      // Search mode: the search response carries its own top-100 facets (one Milvus call
+      // per search). Clear the browse-mode counts so they can't linger beside them.
+      facetsDebugRef.current = undefined;
+      setLiveFacets(null);
+      return;
+    }
+    fetchFacets({ filters })
       .then((res) => {
         // Write the ref synchronously, before setLiveFacets, so the search effect's `.then`
         // (which may resolve before or after this one) always reads the current query's
@@ -170,6 +180,9 @@ export function App() {
         setResults(res.results);
         setTotal(res.total ?? null);
         setMode(res.mode);
+        // A deep search page carries no facets: keep the previous lists rather than blank them.
+        if (res.mode !== "search") setRankedFacets(null);
+        else if (res.facets) setRankedFacets({ brands: res.facets.brands, categories: res.facets.categories });
         setDiag({
           request,
           response: res,
@@ -330,7 +343,7 @@ export function App() {
                 )}
               </div>
               {facets ? (
-                <FilterPanel facets={facets} filters={filters} onChange={patch} live={liveFacets} />
+                <FilterPanel facets={facets} filters={filters} onChange={patch} live={liveFacets} ranked={rankedFacets} />
               ) : (
                 <p className="text-sm text-faint">Loading filters…</p>
               )}
@@ -418,7 +431,7 @@ export function App() {
                 </div>
               )}
               {facets && (
-                <FilterPanel facets={facets} filters={filters} onChange={patch} live={liveFacets} />
+                <FilterPanel facets={facets} filters={filters} onChange={patch} live={liveFacets} ranked={rankedFacets} />
               )}
             </div>
             <div className="flex gap-3 border-t border-line px-5 py-4">

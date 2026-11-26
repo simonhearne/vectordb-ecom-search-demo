@@ -1,6 +1,7 @@
 import type { Facets, FacetsResponse, Filters } from "../lib/types";
 import { LISTED_OPTIONS, NEAR_KM_OPTIONS, RATING_OPTIONS, REVIEW_OPTIONS } from "../lib/config";
 import { CITIES } from "../lib/cities";
+import { facetRows } from "../lib/facetRows";
 import { Stars } from "./Stars";
 import { ChevronDown } from "./icons";
 
@@ -26,11 +27,13 @@ export function FilterPanel({
   filters,
   onChange,
   live,
+  ranked,
 }: {
   facets: Facets;
   filters: Filters;
   onChange: (patch: Partial<Filters>) => void;
-  live?: FacetsResponse | null;
+  live?: FacetsResponse | null; // browse mode: exact /api/facets counts
+  ranked?: { brands: string[]; categories: string[] } | null; // search mode: top-100 values, no counts
 }) {
   // Live price bounds scope the slider to the current query/filters; fall back to the
   // static bounds when there's no live data yet, or an empty result set gives an inverted
@@ -46,20 +49,12 @@ export function FilterPanel({
     onChange({ brands: [...set] });
   };
 
-  // Live per-value counts replace the static lists whenever the proxy has answered; the
-  // static lists (no counts) are the fallback before the first response. A value that is
-  // currently selected always stays listed so it can be unselected, even at zero matches.
-  type Row = { value: string; count: number | null };
-  const withSelected = (rows: Row[], selected: string[]): Row[] => {
-    const seen = new Set(rows.map((r) => r.value));
-    return [...rows, ...selected.filter((v) => !seen.has(v)).map((v) => ({ value: v, count: live ? 0 : null }))];
-  };
-  const brandRows: Row[] = withSelected(
-    live ? live.brands : facets.brands.map((value) => ({ value, count: null })),
-    filters.brands ?? [],
-  );
-  const categoryRows: Row[] = withSelected(
-    live ? live.categories : facets.categories.map((value) => ({ value, count: null })),
+  // Search mode lists values from the search's own top 100 (no counts); browse mode shows
+  // exact live counts; the static lists are the fallback before anything answers. A value
+  // that is currently selected always stays listed so it can be unselected.
+  const brandRows = facetRows({ ranked: ranked?.brands, live: live?.brands, fallback: facets.brands }, filters.brands ?? []);
+  const categoryRows = facetRows(
+    { ranked: ranked?.categories, live: live?.categories, fallback: facets.categories },
     filters.category ? [filters.category] : [],
   );
 
