@@ -1,6 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type {
-  Boost,
   Diagnostics,
   Facets,
   FacetsResponse,
@@ -13,6 +12,7 @@ import type {
 } from "./lib/types";
 import { PAGE_SIZE, POOL_SIZE, DEFAULT_HYBRID_ALPHA } from "./lib/config";
 import { fetchFacets, loadFacets, search } from "./lib/searchClient";
+import { exclusivity } from "./lib/campaign";
 import { Header } from "./components/Header";
 import { BlendSlider } from "./components/BlendSlider";
 import { SearchControls } from "./components/SearchControls";
@@ -69,7 +69,9 @@ export function App() {
   const [fusion, setFusion] = useState<Fusion>("weighted");
   const [synonyms, setSynonyms] = useState(true);
   const [groupByBrand, setGroupByBrand] = useState(false);
-  const [boost, setBoost] = useState<Boost | null>(null);
+  // Merchandising campaign weight: null = Off, 1 = tag only, > 1 boosts. A global
+  // preference like α — it persists across queries.
+  const [campaign, setCampaign] = useState<number | null>(null);
   const [page, setPage] = useState(0);
   const [nonce, setNonce] = useState(0);
 
@@ -127,7 +129,7 @@ export function App() {
   // Reset to first page whenever the committed query, similar seed, filters, or sort change.
   useEffect(() => {
     setPage(0);
-  }, [committedQuery, similarTo, filters, sort, alpha, fusion, synonyms, groupByBrand, boost]);
+  }, [committedQuery, similarTo, filters, sort, alpha, fusion, synonyms, groupByBrand, campaign]);
 
   // Fetch on any input change. reqId guards against out-of-order responses.
   useEffect(() => {
@@ -159,7 +161,7 @@ export function App() {
           understand,
           // Blend/controls only apply to a real query search (BM25 needs query text); omit
           // for browse.
-          ...(rawQ !== "" ? { alpha, fusion, synonyms, groupByBrand, boost } : {}),
+          ...(rawQ !== "" ? { alpha, fusion, synonyms, groupByBrand, campaign } : {}),
         };
     const started = performance.now();
     search(request)
@@ -200,7 +202,7 @@ export function App() {
       .finally(() => {
         if (id === reqId.current) setLoading(false);
       });
-  }, [committedQuery, similarTo, filters, sort, alpha, fusion, synonyms, groupByBrand, boost, page, nonce]);
+  }, [committedQuery, similarTo, filters, sort, alpha, fusion, synonyms, groupByBrand, campaign, page, nonce]);
 
   const patch = (p: Partial<Filters>) => setFilters((prev) => ({ ...prev, ...p }));
   const clearFilters = () => {
@@ -260,13 +262,12 @@ export function App() {
   // The blend control is only meaningful in search mode (a committed query, not similarity).
   const showBlend = committedQuery.trim() !== "" && !similarTo;
 
-  // RRF fusion and a blended α (neither pure keyword nor pure semantic) both run two
-  // rerankers already — Milvus allows only one, so the decay boost can't stack on top.
-  // Purely client-side: mirrors the proxy's own α=0/α=1-only boost rule.
-  const hybrid = fusion === "rrf" || (alpha > 0 && alpha < 1);
-  const boostDisabledReason = hybrid
-    ? "Boost applies at the Keyword or Semantic extremes of the slider (Milvus runs one reranker per search)"
-    : undefined;
+  // A boosting campaign and One-per-brand can't share a request (Milvus refuses a boost
+  // with group_by); mirrors the proxy's effectiveGrouping rule.
+  const { groupDisabledReason, boostDisabledReason } = exclusivity(groupByBrand, campaign);
+  // Sale tags show whenever a campaign is selected (×1.0 tags without boosting) — search
+  // mode only, since browse and similar never carry the campaign.
+  const campaignActive = showBlend && campaign != null;
 
   const summary = () => {
     if (loading) return "Searching…";
@@ -305,8 +306,9 @@ export function App() {
             fusion={fusion} onFusion={setFusion}
             synonyms={synonyms} onSynonyms={setSynonyms}
             groupByBrand={groupByBrand} onGroupByBrand={setGroupByBrand}
-            boost={boost} onBoost={setBoost}
+            campaign={campaign} onCampaign={setCampaign}
             boostDisabledReason={boostDisabledReason}
+            groupDisabledReason={groupDisabledReason}
           />
         }
       />
@@ -373,7 +375,7 @@ export function App() {
               <EmptyState query={committedQuery.trim()} />
             ) : (
               <>
-                <ProductGrid products={results} onMoreLikeThis={moreLikeThis} />
+                <ProductGrid products={results} onMoreLikeThis={moreLikeThis} campaignActive={campaignActive} />
                 <Pagination page={page} hasNext={hasNext} onPage={setPage} />
               </>
             )}
@@ -409,8 +411,9 @@ export function App() {
                     fusion={fusion} onFusion={setFusion}
                     synonyms={synonyms} onSynonyms={setSynonyms}
                     groupByBrand={groupByBrand} onGroupByBrand={setGroupByBrand}
-                    boost={boost} onBoost={setBoost}
+                    campaign={campaign} onCampaign={setCampaign}
                     boostDisabledReason={boostDisabledReason}
+                    groupDisabledReason={groupDisabledReason}
                   />
                 </div>
               )}

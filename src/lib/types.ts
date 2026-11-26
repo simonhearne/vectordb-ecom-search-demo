@@ -8,7 +8,6 @@ export type SortKey =
   | "reviews"
   | "newest";
 
-export type Boost = "cheaper" | "rated" | "popular" | "newest";
 export type Fusion = "weighted" | "rrf";
 
 export interface Filters {
@@ -35,7 +34,6 @@ export interface SearchRequest {
   fusion?: Fusion; // default "weighted"; α only applies to weighted
   synonyms?: boolean; // default true → text_syn_sparse, else text_sparse
   groupByBrand?: boolean; // → groupingField "store", groupSize 1
-  boost?: Boost | null; // → decay reranker (removed from the UI in favour of `campaign`)
   campaign?: number | null; // campaign weight: null/absent = Off, 1 = tag only, >1 boosts (search mode only)
 }
 

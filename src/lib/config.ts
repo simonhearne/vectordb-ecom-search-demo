@@ -1,4 +1,4 @@
-import type { Boost, Fusion, SortKey } from "./types";
+import type { Fusion, SortKey } from "./types";
 
 export const PAGE_SIZE = 24;
 
@@ -36,15 +36,6 @@ export const REVIEW_OPTIONS: { value: number; label: string }[] = [
 export const FUSION_OPTIONS: { key: Fusion; label: string }[] = [
   { key: "weighted", label: "Weighted" },
   { key: "rrf", label: "RRF" },
-];
-
-// NB: no "newest" entry here — TIMESTAMPTZ (first_seen) cannot be a decay reranker input.
-// The Boost type still carries the "newest" literal for other uses; the UI list omits it.
-export const BOOST_OPTIONS: { key: Boost | ""; label: string }[] = [
-  { key: "", label: "No boost" },
-  { key: "cheaper", label: "Boost cheaper" },
-  { key: "rated", label: "Boost better rated" },
-  { key: "popular", label: "Boost popular" },
 ];
 
 export const LISTED_OPTIONS: { value: number; label: string }[] = [
