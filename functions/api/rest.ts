@@ -1,9 +1,10 @@
 // Single source of truth for Milvus 3.0 REST v2 parameter names and instance capabilities,
-// as verified by `npm run probe:v3` on 2026-09-15 against the `amazon_reviews_v3` collection.
-// Change here, nowhere else.
+// as verified by `npm run probe:v3` on 2026-09-15 against the `amazon_reviews_v3` collection,
+// and re-verified unchanged on 2026-11-26 against the build reporting build_time 2026-09-18
+// (gRPC GetVersion; REST v2 has no version endpoint). Change here, nowhere else.
 //
 // The cluster was upgraded to a v3.0.1-class build between the first probe (2026-09-03) and
-// this one, which turned three earlier `false`s true: query-path GROUP BY, search-side
+// the 2026-09-15 one, which turned three earlier `false`s true: query-path GROUP BY, search-side
 // `orderByFields`, and descending order_by. See milvus-io/milvus#52071 (master) / #52118
 // (cherry-pick to 3.0, merged 2026-08-03), released in v3.0.1 on 2026-09-09.
 //
