@@ -61,7 +61,7 @@ const OUTPUT_FIELDS = [
   "store_city",
 ];
 
-// This branch's cluster is dedicated (not serverless) and accepts limit up to 16384
+// The app's cluster is dedicated (not serverless) and accepts limit up to 16384
 // (see npm run probe:v3 / CLAUDE.md STEP 0 findings). The serverless clamps below are
 // kept deliberately anyway, so the proxy behaves the same regardless of which cluster
 // it's pointed at.

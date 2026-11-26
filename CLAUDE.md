@@ -42,14 +42,16 @@ sees the DB key and never calls Zilliz directly.
   `<branch>.vdb-ecom.pages.dev`; production is `vdb-ecom.pages.dev`.
 - Workers AI: `[ai]` binding `AI` in `wrangler.toml`. The binding proxies to real Workers
   AI **even in local dev** (incurs charges).
-- **This branch** (`milvus-3.0`): `ZILLIZ_ENDPOINT`/`ZILLIZ_TOKEN` must point at the dedicated
-  Milvus 3.0-compatible cluster hosting `amazon_reviews_v3` — not the 2.x serverless cluster
-  described elsewhere in this file. It deploys to the **preview** environment of the existing
-  `vdb-ecom` Pages project (preview secrets set via the Pages API, see below), landing at `milvus-3-0.vdb-ecom.pages.dev`. Preview-environment
-  secrets are shared across *all* preview branches, so other preview deploys will also hit the
-  3.0 cluster while these are set. The loader uses a separate `ZILLIZ_WRITE_TOKEN` (data-admin
-  key, `.dev.vars` only, never a Pages secret) — the app's own `ZILLIZ_TOKEN` stays read-only
+- **Both environments** (production and preview) point `ZILLIZ_ENDPOINT`/`ZILLIZ_TOKEN` at the
+  dedicated Milvus 3.0-compatible cluster hosting `amazon_reviews_v3` (Milvus 3.0 merged to
+  `main` 2026-10-05, PR #2). The old 2.x serverless cluster is retired. Preview secrets are shared
+  across *all* preview branches. The loader uses a separate `ZILLIZ_WRITE_TOKEN` (data-admin
+  key, `.dev.vars` only, never a Pages secret). The app's own `ZILLIZ_TOKEN` stays read-only
   (Search/Query/Describe).
+- ⚠️ **Symptom of a wrong-cluster secret:** `can't find collection[database=db_…][collection=amazon_reviews_v3]`.
+  A `db_<hex>` database name means the request reached a *serverless* cluster. The dedicated
+  cluster uses `default`. Check that environment's secrets, then redeploy (secrets only apply to
+  the next deploy).
 
 - **Preview secrets on wrangler 4.101:** `wrangler pages secret put` has no `--environment`
   flag (it only writes production), so preview-environment secrets are set with the Pages API
@@ -61,9 +63,9 @@ sees the DB key and never calls Zilliz directly.
   `CLOUDFLARE_ACCOUNT_ID` before `npm run dev`/`npm run deploy` or wrangler refuses to pick one.
 
 ## Collection — `amazon_reviews_v3` (dedicated Milvus 3.0 cluster, AWS eu-west-1)
-On this branch the app runs against a **dedicated** Milvus 3.0-compatible Zilliz Cloud cluster
-(`in01-…:19530`, REST v2 at that endpoint) — not the 2.x serverless cluster used elsewhere in
-this file. The cluster also holds an unrelated older `amazon_reviews` collection; the app must
+The app runs against a **dedicated** Milvus 3.0-compatible Zilliz Cloud cluster
+(`in01-…:19530`, REST v2 at that endpoint). It replaced the earlier 2.x serverless cluster. The
+cluster also holds an unrelated older `amazon_reviews` collection; the app must
 never touch it.
 
 PK `parent_asin` (VARCHAR). Scalars: `title`, `store` (brand), `main_category`, `image_url`,
@@ -93,7 +95,7 @@ than 30 days before a demo, "Listed within 30 days" returns nothing — run
 $0.0099, no nulls). `hasPrice()` and the `price > 0` clause are kept anyway (harmless, keeps
 the diff focused).
 
-## STEP 0 findings (verified live, this branch)
+## STEP 0 findings (verified live on the 3.0 cluster)
 - Embedding dim **1024** and the Workers AI response shape (`{ shape, data }`) are unchanged.
 - Query-embedding parity between Workers AI (`@cf/qwen/qwen3-embedding-0.6b`) and the parquet's
   stored `text_vec`/`image_vec` (produced by the same Qwen3-Embedding-0.6B / SigLIP pipeline)
@@ -155,7 +157,7 @@ the diff focused).
   One-per-brand toggles, Boost select. Search-mode only, alongside the blend slider.
 - `src/components/DiagnosticsPanel.tsx` — collapsible panel beneath the results showing the
   query, compiled filter, window, latency (client round-trip + server understand/embed/
-  zilliz), and raw results JSON — plus (this branch) server-side sort / group-by / ranker /
+  zilliz), and raw results JSON, plus server-side sort / group-by / ranker /
   sparse field / vector index rows and a "Facet aggregation" section (the four
   `client.query(...)` calls behind `/api/facets`). No tokens row (`run_analyzer` is
   unavailable over REST v2 here).
@@ -195,7 +197,7 @@ re-run query understanding (query text is unchanged). `debug.strategy`/`debug.al
 the resolved blend. NB: "More like this" keeps its own separate `text_vec + image_vec` RRF
 blend (below) — α does not apply there.
 
-This branch adds two more search-mode knobs on top of the α dispatch above: **Fusion**
+Milvus 3.0 adds two more search-mode knobs on top of the α dispatch above: **Fusion**
 (Weighted, using α as above, or **RRF** — `rerank:{strategy:"rrf",params:{k:60}}`, α ignored
 and the slider disabled) and **Synonyms** (default on: BM25 sub-searches run against
 `text_syn_sparse`; off switches to plain `text_sparse`). See "Milvus 3.0 features" below for
@@ -230,7 +232,7 @@ A third query type alongside search/browse. Clicking the hover-revealed "More li
 button on any `ProductCard` runs a similarity search **seeded by that product's stored
 vectors** — no browser embedding. The proxy: (1) reads the seed's `text_vec` + `image_vec`
 by PK via `entities/query` (`outputFields:["text_vec","image_vec"]` — vectors *are*
-retrievable on serverless), (2) runs `entities/hybrid_search` with two sub-searches (one per
+retrievable), (2) runs `entities/hybrid_search` with two sub-searches (one per
 field) blended by **RRF** (`rerank:{strategy:"rrf",params:{k:60}}`), excluding the seed
 (`parent_asin != "<id>"`) and folding in any manual filters. Score field is the RRF
 `distance`. If the seed has no `image_vec`, it degrades to a single `text_vec`
@@ -238,8 +240,8 @@ field) blended by **RRF** (`rerank:{strategy:"rrf",params:{k:60}}`), excluding t
 Client (`App.tsx`): clicking sets `similarTo` (the whole `Product`, for the banner title) and
 starts a **fresh slate** (clears query text + filters, like a new query); a typed search or the
 banner × exits similar mode. Reuses the whole fetch effect, grid, sort, filters, pagination,
-and diagnostics. Serverless caps still apply (sub-search `limit = offset+limit ≤ 1024`). This
-branch's search-mode controls (Fusion/Synonyms/One-per-brand/Boost) are hidden here and don't
+and diagnostics. The proxy's clamps still apply (per-call `limit ≤ 1024`, `offset+limit ≤ 16384`).
+The search-mode controls (Fusion/Synonyms/One-per-brand/Boost) are hidden here and don't
 apply — "More like this" keeps its own fixed RRF blend.
 
 ## Milvus 3.0 features
@@ -312,7 +314,7 @@ milvus-io/milvus#50924 (range/histogram buckets, `count_distinct`, aggregation w
 search, HAVING) and #50925 (ORDER BY aggregate, sort after hybrid/rerank) — both open, no
 target release.
 
-Diagnostics panel additions on this branch: **Sort (server)** — native fields, or `pool N ·
+Milvus 3.0 diagnostics panel additions: **Sort (server)** — native fields, or `pool N ·
 client-side`; **Group by**; **Ranker** (`WeightedRanker(...)` / `RRFRanker(60)` /
 `FunctionScore(...)`); **Sparse field**; **Vector index**; plus a **Facet aggregation** section
 showing the four `client.query(...)` calls behind `/api/facets` — count, price bounds, the
