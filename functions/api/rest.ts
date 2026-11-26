@@ -1,12 +1,14 @@
 // Single source of truth for Milvus 3.0 REST v2 parameter names and instance capabilities,
-// as verified by `npm run probe:v3` on 2026-09-15 against the `amazon_reviews_v3` collection,
-// and re-verified unchanged on 2026-11-26 against the build reporting build_time 2026-09-18
-// (gRPC GetVersion; REST v2 has no version endpoint). Change here, nowhere else.
+// as verified by `npm run probe:v3` against the `amazon_reviews_v3` collection. Last
+// re-verified 2026-11-26 against the build reporting build_time 2026-11-23 — Milvus 3.0.6 by
+// the upgrade record (gRPC GetVersion reports only "Compatible with Milvus 3.0"; REST v2 has
+// no version endpoint). Change here, nowhere else.
 //
-// The cluster was upgraded to a v3.0.1-class build between the first probe (2026-09-03) and
-// the 2026-09-15 one, which turned three earlier `false`s true: query-path GROUP BY, search-side
-// `orderByFields`, and descending order_by. See milvus-io/milvus#52071 (master) / #52118
-// (cherry-pick to 3.0, merged 2026-08-03), released in v3.0.1 on 2026-09-09.
+// History: a v3.0.1-class build (probed 2026-09-15) turned three earlier `false`s true —
+// query-path GROUP BY, search-side `orderByFields`, descending order_by (milvus-io/milvus#52071
+// / #52118, released in v3.0.1 on 2026-09-09). The 3.0.6 build (probed 2026-11-26) fixed
+// prefix-ordered grouped counts (#54393, 3.0.4) and confirmed a boost composes with fusion
+// inside `functionScore` (probe 7b).
 //
 // Method note: the REST v2 decoder is strict about types on fields it knows and *silently
 // drops* fields it does not. Every name below was confirmed by an observable effect, and
@@ -77,17 +79,16 @@ export const CAPS = {
   aggregationGroupByArray: false, // probe 3: "group by field categories has unsupported data type Array"
   aggregationOrderByCount: false, // probe 3: "ORDER BY on aggregate expression 'count(*)' is not yet supported"
   /**
-   * probe 3 — **load-bearing.** A grouped query whose ORDER BY covers only a *prefix* of
-   * the group key returns aggregates that are silently PARTIAL once the limit truncates
-   * the bucket list: the per-shard cut happens before the proxy merges contributions, so
-   * a bucket can be missing another node's rows. Reproduced live — GROUP BY
-   * (main_category, store) ORDER BY main_category over "All Electronics" gives the head
-   * bucket 7 at limit 5, 10 at limit 50, and the true 13 only when nothing is truncated.
-   * An ORDER BY over the FULL group key is exact at every limit, which is why
-   * `facetGroupByParam` takes one field and pairs it with its own order_by.
-   * Upstream: milvus-io/milvus#52067 item 2.
+   * probe 3 — a grouped query whose ORDER BY covers only a *prefix* of the group key.
+   * Before 3.0.4 its aggregates were silently PARTIAL once the limit truncated the bucket
+   * list (the per-shard cut landed before the proxy merged contributions — GROUP BY
+   * (main_category, store) ORDER BY main_category gave 7 at limit 5, 10 at limit 50, the
+   * true 13 only untruncated; milvus-io/milvus#52067 item 2). Fixed by #54393 (3.0.4): the
+   * 2026-11-26 probe reads 11 at limit 5, 11 untruncated, 11 counted directly.
+   * `facetGroupByParam` keeps its single-field, same-field-order_by rule anyway — it is
+   * still the simplest shape that is exact on every build.
    */
-  aggregationPrefixOrderExact: false,
+  aggregationPrefixOrderExact: true,
   aggregationCountWithOthers: false, // probe 3: global count(*) may not be combined with min/max/avg/sum
   aggregationGroupedCountWithOthers: true, // probe 3: ...but a GROUPED count(*) may
   aggregationBucketWindow: 16384, // probe 3: limit+offset cap; page by `key > last` beyond it
@@ -105,6 +106,10 @@ export const CAPS = {
   decayStacksWithFusion: false, // probe 7: ...but it REPLACES `rerank`; only one function allowed
   decayTimestamptz: false,    // probe 7: "decay input field first_seen must be numeric, got Timestamptz"
   boostReranker: true,        // probe 7: params {reranker:"boost", weight, filter} re-scores matches
+  boostWithWeightedFusion: true, // probe 7b: functionScore [weighted fn, boost fn] on hybrid_search — fusion + boost, one call
+  boostWithRrfFusion: true,   // probe 7b: functionScore [rrf fn, boost fn] on hybrid_search
+  boostWithGroupBy: false,    // probe 7b: "don't support use segment scorer with group_by or search_iterator"
+  boostWithRerankField: false, // probe 7b: `rerank` + functionScore boost → "rerankMeta is nil" — put fusion inside functionScore
   timestamptzFilter: true,    // probe 8: first_seen > ISO '...'; output is an ISO-8601 string
   geoStDWithin: true,         // probe 9: st_dwithin(store_location, 'POINT (lon lat)', metres)
   rrfHybrid: true,            // probe 10: rerank {strategy:"rrf", params:{k}}

@@ -3,6 +3,7 @@
 // confirmed) fails a test instead of silently reaching the wire.
 import { describe, it, expect } from "vitest";
 import {
+  CAPS,
   decayParam,
   facetGroupByParam,
   facetOrderByParam,
@@ -117,5 +118,19 @@ describe("pyOrderBy", () => {
   });
   it("renders nothing on search", () => {
     expect(pyOrderBy("price_asc", "search")).toEqual([]);
+  });
+});
+
+describe("CAPS (post-upgrade, build 2026-11-23)", () => {
+  it("boost composes with both fusions inside functionScore", () => {
+    expect(CAPS.boostWithWeightedFusion).toBe(true);
+    expect(CAPS.boostWithRrfFusion).toBe(true);
+  });
+  it("boost refuses group_by and a sibling rerank field", () => {
+    expect(CAPS.boostWithGroupBy).toBe(false);
+    expect(CAPS.boostWithRerankField).toBe(false);
+  });
+  it("prefix-ordered grouped counts are exact since 3.0.4 (milvus#52067)", () => {
+    expect(CAPS.aggregationPrefixOrderExact).toBe(true);
   });
 });
