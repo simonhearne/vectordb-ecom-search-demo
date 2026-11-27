@@ -21,3 +21,23 @@ export function facetRows(
   const seen = new Set(rows.map((r) => r.value));
   return [...rows, ...selected.filter((v) => !seen.has(v)).map((value) => ({ value, count: missingCount }))];
 }
+
+type Ranked = { brands: string[]; categories: string[] };
+
+/**
+ * Standard faceting for the search-mode top-100 lists, with no extra Milvus call. A response
+ * filtered by brand only ever ranks that brand, so while a brand is ticked keep the brand list
+ * from before (likewise categories while a category is set) — otherwise ticking one brand
+ * hides every other. The caller resets `prev` to null when the committed query changes.
+ */
+export function mergeRankedFacets(
+  prev: Ranked | null,
+  next: Ranked,
+  filters: { brands?: string[]; category?: string | null },
+): Ranked {
+  if (!prev) return next;
+  return {
+    brands: filters.brands?.length ? prev.brands : next.brands,
+    categories: filters.category ? prev.categories : next.categories,
+  };
+}

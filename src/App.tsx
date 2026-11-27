@@ -13,6 +13,8 @@ import type {
 import { PAGE_SIZE, POOL_SIZE, DEFAULT_HYBRID_ALPHA } from "./lib/config";
 import { fetchFacets, loadFacets, search } from "./lib/searchClient";
 import { exclusivity } from "./lib/campaign";
+import { mergeRankedFacets } from "./lib/facetRows";
+import { createLatest } from "./lib/latest";
 import { Header } from "./components/Header";
 import { BlendSlider } from "./components/BlendSlider";
 import { SearchControls } from "./components/SearchControls";
@@ -101,6 +103,9 @@ export function App() {
   // (which would be stale — fixed at the render that started this effect run, not at response
   // time). The facets effect writes this the instant its response lands, before setLiveFacets.
   const facetsDebugRef = useRef<FacetsResponse["debug"] | undefined>(undefined);
+  // Ticket per facets-effect run: a browse /api/facets response that resolves after a later
+  // run (e.g. the user has since submitted a query) is dropped instead of applied.
+  const facetsLatest = useRef(createLatest()).current;
   const activeFilters = useMemo(() => countActive(filters), [filters]);
 
   useEffect(() => {
@@ -110,6 +115,7 @@ export function App() {
   // Live facet counts: refetch when the committed query or the filters change (not on
   // page/sort/blend changes). Best-effort — a failure just leaves the prior liveFacets.
   useEffect(() => {
+    const ticket = facetsLatest.next();
     if (similarTo) {
       // A similar-mode search never carries a facet aggregation — clear the ref so a
       // subsequent search effect run can't attach a stale query's facets to it.
@@ -126,6 +132,7 @@ export function App() {
     }
     fetchFacets({ filters })
       .then((res) => {
+        if (!facetsLatest.isCurrent(ticket)) return; // superseded: search mode or newer filters
         // Write the ref synchronously, before setLiveFacets, so the search effect's `.then`
         // (which may resolve before or after this one) always reads the current query's
         // facets rather than a stale closure value.
@@ -135,6 +142,12 @@ export function App() {
       })
       .catch(() => {});
   }, [committedQuery, filters, similarTo]);
+
+  // A new query forgets the remembered top-100 facet lists (mergeRankedFacets keeps them only
+  // across filter changes within one query).
+  useEffect(() => {
+    setRankedFacets(null);
+  }, [committedQuery]);
 
   // Reset to first page whenever the committed query, similar seed, filters, or sort change.
   useEffect(() => {
@@ -182,7 +195,10 @@ export function App() {
         setMode(res.mode);
         // A deep search page carries no facets: keep the previous lists rather than blank them.
         if (res.mode !== "search") setRankedFacets(null);
-        else if (res.facets) setRankedFacets({ brands: res.facets.brands, categories: res.facets.categories });
+        else if (res.facets) {
+          const next = { brands: res.facets.brands, categories: res.facets.categories };
+          setRankedFacets((prev) => mergeRankedFacets(prev, next, request.filters ?? {}));
+        }
         setDiag({
           request,
           response: res,
