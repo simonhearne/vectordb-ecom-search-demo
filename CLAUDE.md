@@ -114,8 +114,12 @@ the diff focused).
   Between 2026-09-03 and 2026-09-15 it moved to a v3.0.1-class build, which turned three
   `false`s true: query-path GROUP BY, search-side `orderByFields`, and descending `order_by`
   (milvus-io/milvus#52071 → #52118, cherry-picked to the 3.0 branch 2026-08-03, released in
-  v3.0.1 on 2026-09-09). A stale `false` costs a feature silently — nothing fails, the app
-  just keeps its fallback. There is no version endpoint over REST v2; the probe is the test.
+  v3.0.1 on 2026-09-09). On 2026-11-26 it was upgraded to **3.0.6** (build_time 2026-11-23),
+  which made prefix-ordered grouped counts exact (#54393, 3.0.4) and let a boost share
+  `functionScore` with the fusion (probe 7b). A stale `false` costs a feature silently —
+  nothing fails, the app just keeps its fallback. There is no version endpoint over REST v2
+  (gRPC `get_server_version(detail=True)` gives only "Compatible with Milvus 3.0" + a build
+  time); the probe is the test.
 
 ## Layout
 - `functions/api/search.ts` — proxy: `POST /api/search` (search when `q` — tunable hybrid
@@ -142,7 +146,16 @@ the diff focused).
   category counts ignore the category filter. Returns `{ total, priceMin, priceMax, brands,
   categories, exact, sampled }`; `exact: false` means only the **category** counts were
   truncated past 32,768 rows — brand counts are never approximate. `public/facets.json` is
-  only the pre-response fallback list.
+  only the pre-response fallback list. **Browse mode only**: in search mode the client never
+  calls it — `/api/search` returns brand/category values from its own top 100 (see below).
+- `functions/api/window.ts` — `searchWindow()`: how deep each request fetches and whether
+  the proxy slices the page. Search mode fetches from offset 0: top 100 (facet depth, and 100
+  per hybrid arm), 200 with a boosting campaign, through `offset+limit` beyond that, native
+  offset paging past `MAX_LIMIT` (1024, no facets then). Browse/similar page natively;
+  scalar sorts keep the `POOL_SIZE` pool.
+- `src/lib/campaign.ts` — the merchandising campaign ("Black Friday sale", 31 brands, ~6.9%
+  of the catalogue), the allowed weights, the `store in [...]` boost filter, and the
+  One-per-brand exclusivity rule. Shared by proxy and UI; the browser sends only a weight.
 - `src/lib/filter.ts` — `compileFilter()` (shared by `search.ts` and `facets.ts`,
   unit-tested): price/rating/reviews/brand/category, plus `PHRASE_MATCH`, the `first_seen`
   date cutoff (`dateCutoffIso`, floored to UTC midnight so the cache key stays stable within a
@@ -154,13 +167,14 @@ the diff focused).
 - `src/lib/cities.ts` — the 40-city `{name, lon, lat}` table (kept in sync with
   `scripts/synth.py`), resolving `Filters.near.city` for `st_dwithin`.
 - `src/components/SearchControls.tsx` — Fusion (Weighted/RRF) segmented control, Synonyms and
-  One-per-brand toggles, Boost select. Search-mode only, alongside the blend slider.
+  One-per-brand toggles, Campaign select. Search-mode only, alongside the blend slider.
 - `src/components/DiagnosticsPanel.tsx` — collapsible panel beneath the results showing the
   query, compiled filter, window, latency (client round-trip + server understand/embed/
   zilliz), and raw results JSON, plus server-side sort / group-by / ranker /
-  sparse field / vector index rows and a "Facet aggregation" section (the four
-  `client.query(...)` calls behind `/api/facets`). No tokens row (`run_analyzer` is
-  unavailable over REST v2 here).
+  sparse field / vector index / campaign / slots-on-sale rows and a "Facet aggregation"
+  section (browse: the four `client.query(...)` calls behind `/api/facets`; search: "top 100
+  of this search · no extra Milvus call"). No tokens row (`run_analyzer` is unavailable over
+  REST v2 here).
 - `src/components/InterpretationNote.tsx` — shows how a NL query was interpreted (cleaned
   text + implied-filter chips), dismissible.
 - `src/App.tsx` — state container: submit-driven search, filters/sort/pagination, drawer,
@@ -187,6 +201,8 @@ Query search blends **dense** vector relevance (`text_vec`) with **BM25 lexical*
   `rerank:{strategy:"weighted",params:{weights:[α,1−α],norm_score:true}}`. `norm_score:true`
   is load-bearing — without it raw BM25 (~9.6) swamps cosine (~1) and the weights aren't
   linear. Sub-search order is positional: dense first so `weights[0]=α` applies to it.
+  Each sub-search fetches at least **100 candidates** (`HYBRID_ARM_DEPTH`), so RRF/weighted
+  fusion can see agreement below the page.
 
 The compiled `filter` applies to every branch/sub-search; the POOL_SIZE over-fetch→sort→slice
 path is unchanged (the blended set is the candidate pool). UI: `BlendSlider` (labels
@@ -201,7 +217,7 @@ Milvus 3.0 adds two more search-mode knobs on top of the α dispatch above: **Fu
 (Weighted, using α as above, or **RRF** — `rerank:{strategy:"rrf",params:{k:60}}`, α ignored
 and the slider disabled) and **Synonyms** (default on: BM25 sub-searches run against
 `text_syn_sparse`; off switches to plain `text_sparse`). See "Milvus 3.0 features" below for
-how **Boost** interacts with fusion.
+how the **Campaign** boost rides alongside fusion.
 
 ## Query understanding
 NL queries like "remote control under $10" are parsed by the proxy via Workers AI JSON mode
@@ -241,7 +257,7 @@ Client (`App.tsx`): clicking sets `similarTo` (the whole `Product`, for the bann
 starts a **fresh slate** (clears query text + filters, like a new query); a typed search or the
 banner × exits similar mode. Reuses the whole fetch effect, grid, sort, filters, pagination,
 and diagnostics. The proxy's clamps still apply (per-call `limit ≤ 1024`, `offset+limit ≤ 16384`).
-The search-mode controls (Fusion/Synonyms/One-per-brand/Boost) are hidden here and don't
+The search-mode controls (Fusion/Synonyms/One-per-brand/Campaign) are hidden here and don't
 apply — "More like this" keeps its own fixed RRF blend.
 
 ## Milvus 3.0 features
@@ -263,14 +279,24 @@ hopes":
   weighted blend; RRF disables the α slider.
 - **One per brand** — `groupingField:"store", groupSize:1`; works on both plain search and
   hybrid search.
-- **Boost**: none / cheaper / better rated / popular — a `functionScore` decay reranker
-  (`type:"Rerank"`, `params:{reranker:"decay", function:"gauss"|"exp", …}`). **Enabled only at
-  α=0 or α=1 under weighted fusion** — a `functionScore` *replaces* the hybrid fusion reranker
-  rather than composing with it, and Milvus allows exactly one rerank function per request, so
-  boost and a blended α (or RRF) are mutually exclusive; `boostDisabledReason` in `App.tsx`
-  mirrors this rule client-side. There is no "boost newest": decay rejects `first_seen`
-  (TIMESTAMPTZ isn't a numeric decay input).
-- **Live catalogue count, price bounds and per-brand/category counts** (`/api/facets`) —
+- **Campaign** (merchandising): Off / ×1.0 (tag only) / ×1.1 / ×1.2 / ×1.5 — a `functionScore`
+  **boost** (`type:"Rerank"`, `params:{reranker:"boost", filter:"store in [...]", weight}`)
+  over the 31-brand campaign in `src/lib/campaign.ts`; promoted cards get a **Sale** tag and
+  diagnostics shows slots on sale. **One call on every path**: single-field search carries
+  `functionScore:[boost]`; hybrid carries `functionScore:[{reranker:"weighted"|"rrf",…}, boost]`
+  and **no `rerank` field** (the server refuses both: "rerankMeta is nil"). `rankerParam()` in
+  `rest.ts` is the one place this is decided. **Exclusive with One per brand** (boost +
+  `groupingField` is refused) — the UI disables the other control and the proxy drops the
+  grouping (`debug.groupingDropped`). With the boost on, the window is 200 from offset 0 and
+  pages are slices of one boosted ordering (a boost only rescores the candidates it is handed).
+  The decay boosts (cheaper/rated/popular) were removed: decay + boost in one `functionScore`
+  fails (`Map failed: column "price" not found`, the bug from the Modash smoke tests), only one
+  decay is allowed per request, and decay rejects TIMESTAMPTZ.
+- **Search-mode facets** — the search's own top 100 rows, tallied in the proxy
+  (`rankedFacetValues`) and returned on `SearchResponse.facets`: brand/category values with
+  **no counts** (a count of 100 results is not a total). No `/api/facets` call while
+  searching, so a search is one Milvus request. Deep pages past 1024 carry no facets.
+- **Browse-mode catalogue count, price bounds and per-brand/category counts** (`/api/facets`) —
   `count(*)` and `min(price)`/`max(price)` are scalar aggregation calls (a global `count(*)`
   can't be combined with others; a *grouped* one can). **Brand counts are a native GROUP BY**
   (`groupByFields` on `entities/query`, added to REST v2 in milvus#52118 and released in
@@ -280,13 +306,11 @@ hopes":
   "N in catalogue matching your search", live price-slider bounds, a count beside every brand,
   and counts in the category dropdown; only the category counts can be labelled approximate.
   There is no ORDER BY on an aggregate yet, so the proxy ranks the buckets itself.
-  ⚠️ The bucket `order_by` is not just for paging: a grouped query whose ORDER BY covers only
-  a **prefix** of the group key returns silently **partial** counts as soon as the limit
-  truncates the bucket list (the per-shard cut lands before the proxy merges contributions —
-  milvus-io/milvus#52067 item 2, reproduced live: GROUP BY (main_category, store) ORDER BY
-  main_category gives a head bucket of 7 at limit 5, 10 at limit 50, and the true 13 only
-  untruncated). `facetGroupByParam` therefore takes a *single* field and is paired with
-  `facetOrderByParam` on that same field, so the unsafe shape cannot be built.
+  History: before 3.0.4 a grouped query whose ORDER BY covered only a **prefix** of the group
+  key returned silently **partial** counts once the limit truncated the bucket list
+  (milvus-io/milvus#52067 item 2; 7 at limit 5, 10 at limit 50, the true 13 untruncated). Fixed
+  by #54393 — the 2026-11-26 probe reads 11/11/11. `facetGroupByParam` still takes a *single*
+  field paired with `facetOrderByParam` on that same field: exact on every build.
 - **Sort** — native `orderByFields` (`"field"` / `"field:asc"` / `"field:desc"`) works on
   `entities/query` and `entities/search`, but only the **query** path sorts the whole filtered
   set; on search it reorders just the window it was handed, so it cannot paginate and is
@@ -303,7 +327,15 @@ highlighter field on `entities/search`/`hybrid_search` — cards show the plain 
 build gains one), GROUP BY on an ARRAY<VARCHAR> key (so category counts stay in the proxy),
 `ORDER BY count(*)` on a grouped query, `order_by` on `entities/hybrid_search` or alongside a
 `functionScore`, `run_analyzer` (no token preview in diagnostics), decay reranking or
-`order_by` on TIMESTAMPTZ, and a whole-set `order_by` on `entities/search`.
+`order_by` on TIMESTAMPTZ, a whole-set `order_by` on `entities/search`, decay + boost (or two
+decays) in one `functionScore`, and a boost with `groupingField`.
+
+Also present, not yet used: **Function Chain** (`functionChains` on `entities/search` and, since
+3.0.3, `entities/hybrid_search`): `merge` (rrf/weighted/max/sum/avg) → `map` (`decay`,
+`num_combine`, …) → `sort` → `limit`. Verified live 2026-11-26: stacked decays on any blend,
+server-side sort on price/`rating_number`/**`first_seen`** with paging, and `decay` on
+`first_seen` with a **microsecond** epoch origin. It is mutually exclusive with `functionScore`,
+so it cannot carry the campaign boost — the candidate for moving the pool sort server-side.
 
 Also present but deliberately unused: **`searchAggregation`** on `entities/search` (buckets
 with per-bucket metrics, nested sub-aggregations and `topHits` snapshots, since v3.0.0). Its
@@ -315,7 +347,9 @@ search, HAVING) and #50925 (ORDER BY aggregate, sort after hybrid/rerank) — bo
 target release.
 
 Milvus 3.0 diagnostics panel additions: **Sort (server)** — native fields, or `pool N ·
-client-side`; **Group by**; **Ranker** (`WeightedRanker(...)` / `RRFRanker(60)` /
-`FunctionScore(...)`); **Sparse field**; **Vector index**; plus a **Facet aggregation** section
-showing the four `client.query(...)` calls behind `/api/facets` — count, price bounds, the
-brand GROUP BY and the category row fetch. No tokens row.
+client-side`; **Group by** (or "dropped: boost + group_by refused"); **Ranker**
+(`WeightedRanker(...)` / `RRFRanker(60)` / `FunctionScore([fusion, campaign])`); **Campaign**
+and **Slots on sale**; **Sparse field**; **Vector index**; plus a **Facet aggregation** section
+— browse: the four `client.query(...)` calls behind `/api/facets` (count, price bounds, the
+brand GROUP BY, the category row fetch); search: "top 100 of this search · no extra Milvus
+call". No tokens row.
