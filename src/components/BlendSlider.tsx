@@ -36,13 +36,15 @@ export function BlendSlider({
 
   return (
     <div className={`flex flex-col gap-1 ${className}`}>
-      <div className="flex items-center justify-between">
+      {/* One line in every mode: the value never wraps, so Weighted and RRF are the same height. */}
+      <div className="flex items-center justify-between gap-3 whitespace-nowrap">
         <span className="eyebrow">Relevance blend</span>
         <span className="text-xs font-medium tabular-nums text-muted">
           {disabled
             ? "rank fusion"
             : rrf
-              ? `RRF ${Math.round(local * 100)}:${100 - Math.round(local * 100)}`
+              ? // keyword:semantic, matching the slider's left and right ends
+                `RRF ${100 - Math.round(local * 100)}:${Math.round(local * 100)}`
               : `${Math.round(local * 100)}% semantic`}
         </span>
       </div>

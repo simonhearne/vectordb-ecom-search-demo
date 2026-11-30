@@ -180,7 +180,7 @@ export function Header({
 
         {showBlend && (
           <div className="mt-2 hidden items-center gap-4 md:flex">
-            <div className="w-44"><BlendSlider alpha={alpha} onChange={onAlpha} rrf={blendRrf} /></div>
+            <div className="w-56"><BlendSlider alpha={alpha} onChange={onAlpha} rrf={blendRrf} /></div>
             {controls}
           </div>
         )}
