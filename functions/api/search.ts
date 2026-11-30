@@ -4,7 +4,6 @@
  * The browser never sees the DB key and never calls Zilliz directly.
  */
 import type {
-  Boost,
   Filters,
   Fusion,
   Product,
@@ -12,12 +11,12 @@ import type {
   SearchResponse,
   SortKey,
 } from "../../src/lib/types";
-import { POOL_SIZE, DEFAULT_HYBRID_ALPHA } from "../../src/lib/config";
+import { resolveAlpha } from "../../src/lib/blend";
 import { compileFilter, dateCutoffIso, esc, extractPhrase } from "../../src/lib/filter";
 import type { QueryMode } from "./rest";
 import {
   CAPS,
-  decayParam,
+  effectiveGrouping,
   groupParam,
   highlighterParam,
   nativeOrderByFields,
@@ -29,9 +28,12 @@ import {
   pyList,
   pyOrderBy,
   pyRanker,
+  rankerParam,
   rrfRerank,
-  weightedRerank,
 } from "./rest";
+import { FACET_DEPTH, MAX_LIMIT, searchWindow } from "./window";
+import { CAMPAIGN, campaignBoosts, isCampaignProduct, normalizeCampaign } from "../../src/lib/campaign";
+import { rankedFacetValues } from "../../src/lib/facetCounts";
 
 const MODEL = "@cf/qwen/qwen3-embedding-0.6b";
 const COLLECTION = "amazon_reviews_v3";
@@ -61,11 +63,11 @@ const OUTPUT_FIELDS = [
   "store_city",
 ];
 
-// This branch's cluster is dedicated (not serverless) and accepts limit up to 16384
+// The app's cluster is dedicated (not serverless) and accepts limit up to 16384
 // (see npm run probe:v3 / CLAUDE.md STEP 0 findings). The serverless clamps below are
 // kept deliberately anyway, so the proxy behaves the same regardless of which cluster
 // it's pointed at.
-const MAX_LIMIT = 1024;
+// MAX_LIMIT (the per-call cap) lives in ./window with the rest of the depth rules.
 const MAX_WINDOW = 16384;
 
 // POOL_SIZE (sort depth) is shared with the client via src/lib/config so the UI can detect
@@ -137,7 +139,7 @@ function pySearch(opts: {
   mode?: QueryMode;
   group?: boolean;
   highlight?: boolean;
-  // The FunctionScore rendering of a decay boost — only the single-field paths carry one.
+  // pyRanker's rendering: a FunctionScore when the campaign boosts, else null (native order).
   ranker?: string | null;
 }): string {
   return [
@@ -434,10 +436,7 @@ function canonicalFilters(f: Filters = {}): Record<string, unknown> {
 // Reduce a request to its determinant fields, applying the same defaults/clamping the
 // handler uses, so equivalent requests collide on one cache entry.
 function normalizeForKey(body: SearchRequest): Record<string, unknown> {
-  const alpha = Math.min(
-    1,
-    Math.max(0, typeof body.alpha === "number" ? body.alpha : DEFAULT_HYBRID_ALPHA),
-  );
+  const alpha = resolveAlpha(body.alpha, body.fusion === "rrf" ? "rrf" : "weighted");
   const limit = Math.min(Math.max(1, Math.floor(body.limit ?? 24)), MAX_LIMIT);
   return {
     q: (body.q ?? "").trim(),
@@ -450,8 +449,8 @@ function normalizeForKey(body: SearchRequest): Record<string, unknown> {
     fusion: body.fusion === "rrf" ? "rrf" : "weighted",
     synonyms: body.synonyms !== false,
     groupByBrand: body.groupByBrand === true,
-    boost: body.boost ?? null,
-    day: new Date().toISOString().slice(0, 10), // boost "newest" origin and date cutoffs roll daily
+    campaign: normalizeCampaign(body.campaign),
+    day: new Date().toISOString().slice(0, 10), // date cutoffs roll daily
     filters: canonicalFilters(body.filters),
   };
 }
@@ -539,7 +538,8 @@ async function runSearch(env: Env, body: SearchRequest): Promise<Response> {
     // it (`orderByFields` exists only on `entities/query`), so resolve it up front.
     const mode: QueryMode = seedId ? "similar" : rawQ ? "search" : "browse";
     // Dense/semantic weight for hybrid search: 0 = pure BM25, 1 = pure dense. Clamp to [0,1].
-    const alpha = Math.min(1, Math.max(0, typeof body.alpha === "number" ? body.alpha : DEFAULT_HYBRID_ALPHA));
+    // Dense weight for whichever fusion runs: weighted α, or the RRF path weights [α, 1−α].
+    const alpha = resolveAlpha(body.alpha, body.fusion === "rrf" ? "rrf" : "weighted");
     // How the two sub-searches are fused when both run: weighted (α-tunable) or RRF.
     const fusion: Fusion = body.fusion === "rrf" ? "rrf" : "weighted";
     // Lexical field: the synonym-expanded analyzer by default ("tablet" also matches iPad),
@@ -547,11 +547,10 @@ async function runSearch(env: Env, body: SearchRequest): Promise<Response> {
     const synonyms = body.synonyms !== false;
     const sparseField = synonyms ? "text_syn_sparse" : "text_sparse";
     const groupByBrand = body.groupByBrand === true;
-    // `newest` would need a TIMESTAMPTZ decay input, which this build rejects (probe 7), so
-    // `decaySpec` returns null for it — treat it as no boost rather than a silent no-op.
-    const boost: Boost | null = (["cheaper", "rated", "popular"] as readonly string[]).includes(body.boost ?? "")
-      ? (body.boost as Boost)
-      : null;
+    // Campaign weight: only the listed weights count (anything else is Off), and only a
+    // query search carries it — browse and similar never boost or tag.
+    const campaign = normalizeCampaign(body.campaign);
+    const campaignBoost = mode === "search" && campaignBoosts(campaign);
 
     const offset = Math.max(0, Math.floor(body.offset ?? 0));
     let limit = Math.floor(body.limit ?? 24);
@@ -566,11 +565,13 @@ async function runSearch(env: Env, body: SearchRequest): Promise<Response> {
     const nativeOrderBy = nativeOrderByFields(sort, mode);
     // Every other scalar sort still can't be paginated at the DB: over-fetch a
     // relevance-ranked pool at offset 0, sort it whole, then slice the page below.
-    // Relevance keeps native, unbounded offset/limit pagination. fetchLimit/fetchOffset
-    // drive every Zilliz branch.
+    // Search mode also fetches a fixed-depth window from offset 0 (top 100 for facets and
+    // per-arm depth; 200 with a boosting campaign) and slices the page — see ./window.
+    // Browse/similar relevance keep native offset paging. The window drives every branch.
     const sorted = sort !== "relevance" && !nativeOrderBy;
-    const fetchLimit = sorted ? Math.min(POOL_SIZE, MAX_LIMIT) : limit;
-    const fetchOffset = sorted ? 0 : offset;
+    const win = searchWindow({ mode, sorted, campaignBoost, offset, limit });
+    const fetchLimit = win.fetchLimit;
+    const fetchOffset = win.fetchOffset;
 
     const t0 = Date.now();
 
@@ -625,6 +626,7 @@ async function runSearch(env: Env, body: SearchRequest): Promise<Response> {
     let sparseFieldUsed: "text_sparse" | "text_syn_sparse" | undefined;
     let ranker: string | undefined;
     let pymilvusQuery: string | undefined;
+    let groupingDropped: boolean | undefined;
     let zStart: number;
 
     if (seedId) {
@@ -647,7 +649,7 @@ async function runSearch(env: Env, body: SearchRequest): Promise<Response> {
       const exclude = `parent_asin != "${esc(seedId)}"`;
       const subFilter = filter ? `${filter} and ${exclude}` : exclude;
       // Each sub-search must surface enough candidates to fill the requested window.
-      const subLimit = Math.min(fetchOffset + fetchLimit, MAX_LIMIT);
+      const subLimit = win.subLimit;
 
       zStart = Date.now();
       if (Array.isArray(imageVec) && imageVec.length) {
@@ -707,19 +709,21 @@ async function runSearch(env: Env, body: SearchRequest): Promise<Response> {
       // Tunable blend of dense (text_vec) + BM25 lexical (the sparse field). Dispatch on
       // fusion + alpha: weighted α>=1 pure dense, weighted α<=0 pure BM25 (skips the
       // embedding), otherwise a hybrid fused by RRF or by the weighted reranker.
-      // Each sub-search must surface enough candidates to fill the requested window.
-      const subLimit = Math.min(fetchOffset + fetchLimit, MAX_LIMIT);
+      // Each sub-search sees at least HYBRID_ARM_DEPTH candidates (see ./window), so the
+      // fusion can see agreement below the page.
+      const subLimit = win.subLimit;
       const hybrid = fusion === "rrf" || (alpha > 0 && alpha < 1);
-      // A decay boost is sent as a FunctionScore, and on hybrid search that REPLACES the
-      // fusion reranker — only one reranker per request (probe 7). So the boost applies on
-      // the single-field paths only; hybrid keeps its fusion and the UI greys the boost out.
-      const boostActive = !!boost && (!hybrid || CAPS.decayStacksWithFusion);
+      // One plan decides fusion + campaign boost for every path (rankerParam): on hybrid a
+      // boost shares functionScore with the fusion function — one call (probe 7b).
+      const rankerOpts = { mode, hybrid, fusion, alpha, campaign };
       // No highlighter exists on this build (probe 4) — both CAPS are false, so this is
       // always false. Kept as the gate a highlighting build would flip.
       const highlight =
         alpha < 1 || fusion === "rrf" ? (hybrid ? CAPS.highlightHybrid : CAPS.highlightSparse) : false;
-      // groupingField works on both entities/search and entities/hybrid_search (probe 6).
-      const group = groupByBrand;
+      // groupingField works on both entities/search and entities/hybrid_search (probe 6),
+      // but not alongside a boost (probe 7b) — the boost wins and debug says so.
+      const { group, dropped } = effectiveGrouping(groupByBrand, campaign);
+      groupingDropped = dropped || undefined;
       const common = {
         // `orderByParam` renders {} in search mode by design: search's own `orderByFields`
         // sorts only the window it was handed, so it cannot paginate, and it is refused
@@ -733,7 +737,7 @@ async function runSearch(env: Env, body: SearchRequest): Promise<Response> {
         outputFields: OUTPUT_FIELDS,
       };
       // One gate for both the wire request and the transcript, so they cannot disagree.
-      const rankerText = pyRanker({ fusion, alpha, boost: boostActive ? boost : null, hybrid }, now);
+      const rankerText = pyRanker(rankerOpts);
       // Read the diagnostics back off the builders, so `groupBy` can only claim a grouping
       // the request actually carries. `sparseField` is set per branch — the pure-dense path
       // never touches a sparse field, so it must not advertise one.
@@ -762,7 +766,7 @@ async function runSearch(env: Env, body: SearchRequest): Promise<Response> {
           data: [cleanedQuery],
           annsField: sparseField,
           ...(filter ? { filter } : {}),
-          ...(boostActive ? decayParam(boost, now) : {}),
+          ...rankerParam(rankerOpts),
           ...common,
         });
         rows = out.data ?? [];
@@ -791,7 +795,7 @@ async function runSearch(env: Env, body: SearchRequest): Promise<Response> {
           data: [vector],
           annsField: ANNS_FIELD,
           ...(filter ? { filter } : {}),
-          ...(boostActive ? decayParam(boost, now) : {}),
+          ...rankerParam(rankerOpts),
           ...common,
         });
         rows = out.data ?? [];
@@ -824,9 +828,9 @@ async function runSearch(env: Env, body: SearchRequest): Promise<Response> {
             { data: [vector], annsField: "text_vec", ...(filter ? { filter } : {}), limit: subLimit },
             { data: [cleanedQuery], annsField: sparseField, ...(filter ? { filter } : {}), limit: subLimit },
           ],
-          // The fusion reranker owns `rerank` here — a decay FunctionScore would replace it
-          // (probe 7), which is why `boostActive` is false on this path.
-          ...(fusion === "rrf" ? rrfRerank() : weightedRerank(alpha)),
+          // `rerank` (fusion alone) or functionScore [fusion, boost] — never both: the server
+          // refuses a `rerank` field beside a boost (CAPS.boostWithRerankField).
+          ...rankerParam(rankerOpts),
           ...common,
         });
         rows = out.data ?? [];
@@ -852,19 +856,18 @@ async function runSearch(env: Env, body: SearchRequest): Promise<Response> {
     // `applySort` relies on Array.prototype.sort being stable (V8/Workers) so equal keys
     // keep relevance order — load-bearing for consistent ordering across pages.
     const pool = rows.map(toProduct);
-    let results: Product[];
-    let total: number | undefined;
-    if (sorted) {
-      const ranked = applySort(pool, sort);
-      results = ranked.slice(offset, offset + limit);
-      total = ranked.length; // candidate-pool count (capped at POOL_SIZE)
-    } else {
-      results = pool; // native DB-ordered page (relevance, or the browse price-ascending order_by)
-    }
+    const ordered = sorted ? applySort(pool, sort) : pool;
+    // Sliced: the proxy fetched from offset 0 (pool sort, or the search-mode window) and cuts
+    // the page here. Otherwise the DB already returned exactly this page.
+    const results: Product[] = win.sliced ? ordered.slice(offset, offset + limit) : ordered;
+    // Only a scalar sort has a meaningful total: the candidate-pool count (capped at POOL_SIZE).
+    const total: number | undefined = sorted ? ordered.length : undefined;
     const payload: SearchResponse = {
       results,
       total,
       mode,
+      // Tallied over the rows in server (relevance/boost) order, before any scalar sort.
+      facets: win.facets ? { ...rankedFacetValues(rows, FACET_DEPTH), depth: FACET_DEPTH } : undefined,
       parsed: rawQ
         ? { applied, originalQuery: rawQ, cleanedQuery, filters: impliedFilters }
         : undefined,
@@ -884,6 +887,12 @@ async function runSearch(env: Env, body: SearchRequest): Promise<Response> {
         groupBy,
         ranker,
         sparseField: mode === "search" ? sparseFieldUsed : undefined,
+        campaign:
+          mode === "search" && campaign != null
+            ? { name: CAMPAIGN.name, weight: campaign, boosted: campaignBoost, onPage: results.filter(isCampaignProduct).length, pageSize: limit }
+            : undefined,
+        groupingDropped,
+        candidates: win.sliced ? fetchLimit : undefined,
         indexType: await indexTypeP,
         pymilvusQuery,
         count: results.length,

@@ -50,7 +50,7 @@ export function DiagnosticsPanel({ diag }: { diag: Diagnostics }) {
             <Metric label="Sort" value={request.sort ?? "relevance"} />
             <Metric
               label="Window"
-              value={`limit ${d?.limit ?? "—"} · offset ${d?.offset ?? "—"}`}
+              value={`limit ${d?.limit ?? "—"} · offset ${d?.offset ?? "—"}${d?.candidates ? ` · from top ${d.candidates}` : ""}`}
             />
             <Metric label="Results returned" value={d?.count ?? response.results.length} />
             <Metric label="ANNS field" value={d?.annsField ?? "—"} />
@@ -60,7 +60,9 @@ export function DiagnosticsPanel({ diag }: { diag: Diagnostics }) {
                 d?.strategy
                   ? d.strategy === "weighted"
                     ? `weighted (α=${(d.alpha ?? 0).toFixed(2)})`
-                    : d.strategy
+                    : d.strategy === "rrf" && d.alpha !== undefined
+                      ? `rrf (weights ${(d.alpha).toFixed(2)} : ${(1 - d.alpha).toFixed(2)})`
+                      : d.strategy
                   : "—"
               }
             />
@@ -76,7 +78,15 @@ export function DiagnosticsPanel({ diag }: { diag: Diagnostics }) {
                     : "relevance"
               }
             />
-            <Metric label="Group by" value={d?.groupBy ?? "—"} />
+            <Metric label="Group by" value={d?.groupingDropped ? "dropped: boost + group_by refused" : (d?.groupBy ?? "—")} />
+            <Metric
+              label="Campaign"
+              value={d?.campaign ? (d.campaign.boosted ? `${d.campaign.name} ×${d.campaign.weight}` : `${d.campaign.name} · tag only`) : "—"}
+            />
+            <Metric
+              label="Slots on sale"
+              value={d?.campaign ? `${d.campaign.onPage} of ${d.campaign.pageSize}` : "—"}
+            />
             <Metric label="Ranker" value={d?.ranker ?? "—"} mono />
             <Metric label="Sparse field" value={d?.sparseField ?? "—"} mono />
             <Metric label="Vector index" value={d?.indexType ?? "—"} mono />
@@ -108,7 +118,14 @@ export function DiagnosticsPanel({ diag }: { diag: Diagnostics }) {
             </div>
           )}
 
-          {diag.facets && (
+          {response.mode === "search" && response.facets ? (
+            <div className="mt-5">
+              <span className="eyebrow">Facet aggregation</span>
+              <p className="mt-1.5 rounded-lg bg-paper px-3 py-2.5 font-mono text-xs text-ink">
+                Facets: top {response.facets.depth} of this search · no extra Milvus call
+              </p>
+            </div>
+          ) : diag.facets && (
             <div className="mt-5">
               <span className="eyebrow">Facet aggregation · {diag.facets.zillizMs} ms</span>
               <pre className="mt-1.5 overflow-x-auto rounded-lg bg-paper px-3 py-2.5 font-mono text-xs leading-relaxed text-ink whitespace-pre">

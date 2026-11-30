@@ -3,6 +3,7 @@ import type { Product } from "../lib/types";
 import { hasPrice } from "../lib/types";
 import { daysSince } from "../lib/highlight";
 import { NEW_BADGE_DAYS } from "../lib/config";
+import { CAMPAIGN, isCampaignProduct } from "../lib/campaign";
 import { Stars } from "./Stars";
 import { ImageOffIcon, SimilarIcon } from "./icons";
 
@@ -16,10 +17,12 @@ export function ProductCard({
   product,
   index,
   onMoreLikeThis,
+  campaignActive = false,
 }: {
   product: Product;
   index: number;
   onMoreLikeThis?: (p: Product) => void;
+  campaignActive?: boolean; // a campaign is selected (search mode): tag its products "Sale"
 }) {
   const [broken, setBroken] = useState(false);
   const p = product;
@@ -52,6 +55,16 @@ export function ProductCard({
         {p.first_seen && daysSince(p.first_seen) <= NEW_BADGE_DAYS && (
           <span className="absolute right-3 top-3 rounded-full bg-accent px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-white">
             New
+          </span>
+        )}
+        {campaignActive && isCampaignProduct(p) && (
+          // Bottom-left: the brand chip holds top-left, "New" top-right, "More like this"
+          // bottom-right on hover.
+          <span
+            title={CAMPAIGN.name}
+            className="absolute bottom-3 left-3 rounded-full bg-ink px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-paper"
+          >
+            Sale
           </span>
         )}
         {onMoreLikeThis && (

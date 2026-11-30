@@ -1,18 +1,22 @@
 // Single source of truth for Milvus 3.0 REST v2 parameter names and instance capabilities,
-// as verified by `npm run probe:v3` on 2026-09-15 against the `amazon_reviews_v3` collection.
-// Change here, nowhere else.
+// as verified by `npm run probe:v3` against the `amazon_reviews_v3` collection. Last
+// re-verified 2026-11-26 against the build reporting build_time 2026-11-23 — Milvus 3.0.6 by
+// the upgrade record (gRPC GetVersion reports only "Compatible with Milvus 3.0"; REST v2 has
+// no version endpoint). Change here, nowhere else.
 //
-// The cluster was upgraded to a v3.0.1-class build between the first probe (2026-09-03) and
-// this one, which turned three earlier `false`s true: query-path GROUP BY, search-side
-// `orderByFields`, and descending order_by. See milvus-io/milvus#52071 (master) / #52118
-// (cherry-pick to 3.0, merged 2026-08-03), released in v3.0.1 on 2026-09-09.
+// History: a v3.0.1-class build (probed 2026-09-15) turned three earlier `false`s true —
+// query-path GROUP BY, search-side `orderByFields`, descending order_by (milvus-io/milvus#52071
+// / #52118, released in v3.0.1 on 2026-09-09). The 3.0.6 build (probed 2026-11-26) fixed
+// prefix-ordered grouped counts (#54393, 3.0.4) and confirmed a boost composes with fusion
+// inside `functionScore` (probe 7b).
 //
 // Method note: the REST v2 decoder is strict about types on fields it knows and *silently
 // drops* fields it does not. Every name below was confirmed by an observable effect, and
 // every `false` below by a wrong-typed value being accepted (i.e. the field is absent from
 // the request struct), not merely by a call "succeeding".
 
-import type { Boost, Fusion, SortKey } from "../../src/lib/types";
+import type { Fusion, SortKey } from "../../src/lib/types";
+import { campaignBoosts, campaignFilter } from "../../src/lib/campaign";
 
 export const REST_NAMES = {
   /**
@@ -76,17 +80,16 @@ export const CAPS = {
   aggregationGroupByArray: false, // probe 3: "group by field categories has unsupported data type Array"
   aggregationOrderByCount: false, // probe 3: "ORDER BY on aggregate expression 'count(*)' is not yet supported"
   /**
-   * probe 3 — **load-bearing.** A grouped query whose ORDER BY covers only a *prefix* of
-   * the group key returns aggregates that are silently PARTIAL once the limit truncates
-   * the bucket list: the per-shard cut happens before the proxy merges contributions, so
-   * a bucket can be missing another node's rows. Reproduced live — GROUP BY
-   * (main_category, store) ORDER BY main_category over "All Electronics" gives the head
-   * bucket 7 at limit 5, 10 at limit 50, and the true 13 only when nothing is truncated.
-   * An ORDER BY over the FULL group key is exact at every limit, which is why
-   * `facetGroupByParam` takes one field and pairs it with its own order_by.
-   * Upstream: milvus-io/milvus#52067 item 2.
+   * probe 3 — a grouped query whose ORDER BY covers only a *prefix* of the group key.
+   * Before 3.0.4 its aggregates were silently PARTIAL once the limit truncated the bucket
+   * list (the per-shard cut landed before the proxy merged contributions — GROUP BY
+   * (main_category, store) ORDER BY main_category gave 7 at limit 5, 10 at limit 50, the
+   * true 13 only untruncated; milvus-io/milvus#52067 item 2). Fixed by #54393 (3.0.4): the
+   * 2026-11-26 probe reads 11 at limit 5, 11 untruncated, 11 counted directly.
+   * `facetGroupByParam` keeps its single-field, same-field-order_by rule anyway — it is
+   * still the simplest shape that is exact on every build.
    */
-  aggregationPrefixOrderExact: false,
+  aggregationPrefixOrderExact: true,
   aggregationCountWithOthers: false, // probe 3: global count(*) may not be combined with min/max/avg/sum
   aggregationGroupedCountWithOthers: true, // probe 3: ...but a GROUPED count(*) may
   aggregationBucketWindow: 16384, // probe 3: limit+offset cap; page by `key > last` beyond it
@@ -104,6 +107,11 @@ export const CAPS = {
   decayStacksWithFusion: false, // probe 7: ...but it REPLACES `rerank`; only one function allowed
   decayTimestamptz: false,    // probe 7: "decay input field first_seen must be numeric, got Timestamptz"
   boostReranker: true,        // probe 7: params {reranker:"boost", weight, filter} re-scores matches
+  boostWithWeightedFusion: true, // probe 7b: functionScore [weighted fn, boost fn] on hybrid_search — fusion + boost, one call
+  boostWithRrfFusion: true,   // probe 7b: functionScore [rrf fn, boost fn] on hybrid_search
+  boostWithGroupBy: false,    // probe 7b: "don't support use segment scorer with group_by or search_iterator"
+  boostWithRerankField: false, // probe 7b: `rerank` + functionScore boost → "rerankMeta is nil" — put fusion inside functionScore
+  rrfWeights: true,           // probe 7c: rrf params.weights (one per sub-search, 0..1) reorder the fusion; 3.0.1+ (older builds ignore them)
   timestamptzFilter: true,    // probe 8: first_seen > ISO '...'; output is an ISO-8601 string
   geoStDWithin: true,         // probe 9: st_dwithin(store_location, 'POINT (lon lat)', metres)
   rrfHybrid: true,            // probe 10: rerank {strategy:"rrf", params:{k}}
@@ -218,43 +226,71 @@ export const groupParam = (on: boolean): Record<string, unknown> =>
  */
 export const highlighterParam = (_on: boolean): Record<string, unknown> => ({});
 
-/**
- * Decay-reranker parameters per boost. `newest` would need a TIMESTAMPTZ decay input,
- * which probe 7 rejected ("decay input field first_seen must be numeric"), so it is always
- * null here — which is why BOOST_OPTIONS has no "newest" entry.
- */
-export function decaySpec(boost: Boost, now: Date): { field: string; params: Record<string, unknown> } | null {
-  switch (boost) {
-    case "cheaper": return { field: "price", params: { reranker: "decay", function: "gauss", origin: 0, scale: 30, offset: 10, decay: 0.5 } };
-    case "rated": return { field: "average_rating", params: { reranker: "decay", function: "gauss", origin: 5, scale: 1, offset: 0.2, decay: 0.5 } };
-    case "popular": return { field: "rating_number", params: { reranker: "decay", function: "exp", origin: 500000, scale: 100000, offset: 0, decay: 0.5 } };
-    case "newest": {
-      if (!CAPS.decayTimestamptz) return null;
-      const day = new Date(now); day.setUTCHours(0, 0, 0, 0);
-      return { field: "first_seen", params: { reranker: "decay", function: "gauss", origin: day.toISOString().replace(/\.\d{3}Z$/, "Z"), scale: "30d", decay: 0.5 } };
-    }
-  }
-}
-
-/**
- * The verified decay shape (probe 7): `functionScore.functions[]` with `type` exactly
- * `"Rerank"` (case-sensitive). It *replaces* any `rerank` fusion on hybrid search and only
- * one function is accepted — see CAPS.decayStacksWithFusion.
- */
-export function decayParam(boost: Boost | null | undefined, now: Date): Record<string, unknown> {
-  if (!boost) return {};
-  const spec = decaySpec(boost, now);
-  if (!spec) return {};
-  return {
-    [REST_NAMES.decayStyle]: {
-      functions: [{ name: boost, type: "Rerank", inputFieldNames: [spec.field], params: spec.params }],
-    },
-  };
-}
-
 export const weightedRerank = (alpha: number) =>
   ({ rerank: { strategy: "weighted", params: { weights: [alpha, 1 - alpha], norm_score: true } } });
-export const rrfRerank = () => ({ rerank: { strategy: "rrf", params: { k: 60 } } });
+/** Per-path RRF weights [α, 1−α] (dense first), or none on a build without weighted RRF. */
+const rrfWeights = (alpha: number): { weights?: number[] } =>
+  CAPS.rrfWeights ? { weights: [Number(alpha.toFixed(4)), Number((1 - alpha).toFixed(4))] } : {};
+
+/** RRF fusion; weighted by α when given (search), classic when not ("More like this"). */
+export const rrfRerank = (alpha?: number) =>
+  ({ rerank: { strategy: "rrf", params: { k: 60, ...(alpha === undefined ? {} : rrfWeights(alpha)) } } });
+
+// --- campaign boost --------------------------------------------------------------------
+
+/**
+ * The campaign boost (probe 7 / 7b): campaign products' scores × `weight`. The filter comes
+ * from shared config, never from the request, so the browser can only choose a weight.
+ */
+export const boostFunction = (weight: number): Record<string, unknown> => ({
+  name: "campaign",
+  type: "Rerank",
+  params: { reranker: "boost", filter: campaignFilter(), weight },
+});
+
+/** The fusion step as a `functionScore` function, for when a boost rides alongside it. */
+const fusionFunction = (fusion: Fusion, alpha: number): Record<string, unknown> => ({
+  name: "fusion",
+  type: "Rerank",
+  params: fusion === "rrf" ? { reranker: "rrf", k: 60, ...rrfWeights(alpha) } : { reranker: "weighted", weights: [alpha, 1 - alpha], norm_score: true },
+});
+
+export type RankerOpts = { mode: QueryMode; hybrid: boolean; fusion: Fusion; alpha: number; campaign: number | null };
+
+/** What reranks a request: the fusion (hybrid only) and the boost weight (null = none). */
+function rankerPlan(o: RankerOpts): { fusion: Fusion | null; boost: number | null } {
+  const fusion = o.hybrid ? o.fusion : null;
+  const wantsBoost = o.mode === "search" && campaignBoosts(o.campaign);
+  // On hybrid the boost must share functionScore with the fusion (probe 7b); a build that
+  // cannot do that for this fusion keeps the fusion and drops the boost.
+  const boostOk = !fusion || (fusion === "rrf" ? CAPS.boostWithRrfFusion : CAPS.boostWithWeightedFusion);
+  return { fusion, boost: wantsBoost && boostOk ? o.campaign : null };
+}
+
+/**
+ * The rerank fragment for a search request — the ONE place fusion and boost are decided.
+ *  - single-field, no boost: {} (native order)
+ *  - single-field + boost: functionScore [boost]
+ *  - hybrid, no boost: the legacy `rerank` field (weighted / RRF)
+ *  - hybrid + boost: functionScore [fusion, boost], and NO `rerank` — the server refuses
+ *    both together ("rerankMeta is nil", CAPS.boostWithRerankField)
+ */
+export function rankerParam(o: RankerOpts): Record<string, unknown> {
+  const plan = rankerPlan(o);
+  if (plan.boost != null) {
+    const functions = [...(plan.fusion ? [fusionFunction(plan.fusion, o.alpha)] : []), boostFunction(plan.boost)];
+    return { [REST_NAMES.decayStyle]: { functions } };
+  }
+  if (plan.fusion === "rrf") return rrfRerank(o.alpha);
+  if (plan.fusion === "weighted") return weightedRerank(o.alpha);
+  return {};
+}
+
+/** Boost and group_by cannot share a request (CAPS.boostWithGroupBy): the boost wins. */
+export function effectiveGrouping(groupByBrand: boolean, campaign: number | null): { group: boolean; dropped: boolean } {
+  const conflict = groupByBrand && campaignBoosts(campaign) && !CAPS.boostWithGroupBy;
+  return { group: groupByBrand && !conflict, dropped: conflict };
+}
 
 // --- pymilvus rendering fragments ------------------------------------------------------
 // Each mirrors the builder above it and renders nothing whenever that builder sends nothing.
@@ -272,24 +308,30 @@ export const pyGroup = (on: boolean): string[] =>
 /** No-op twin of `highlighterParam` — nothing is sent, so nothing is rendered. */
 export const pyHighlighter = (_on: boolean): string[] => [];
 
-export function pyDecayFunction(boost: Boost, now: Date): string | null {
-  const spec = decaySpec(boost, now);
-  if (!spec) return null;
-  const params = Object.entries(spec.params).map(([k, v]) => `"${k}": ${typeof v === "string" ? `"${v}"` : v}`).join(", ");
-  return `Function(name="${boost}", function_type=FunctionType.RERANK, input_field_names=["${spec.field}"], params={${params}})`;
-}
+/** A Python literal for a JSON-ish value: strings quoted, booleans as True/False. */
+const pyValue = (v: unknown): string =>
+  typeof v === "string" ? JSON.stringify(v)
+  : typeof v === "boolean" ? (v ? "True" : "False")
+  : typeof v === "number" ? pyNum(v)
+  : Array.isArray(v) ? `[${v.map(pyValue).join(", ")}]`
+  : String(v);
+const pyFunction = (f: { name: string; params: Record<string, unknown> }): string =>
+  `Function(name="${f.name}", function_type=FunctionType.RERANK, input_field_names=[], params={${Object.entries(f.params)
+    .map(([k, v]) => `"${k}": ${pyValue(v)}`)
+    .join(", ")}})`;
 
 /**
- * The `ranker=` argument for the transcript; null when the request carries no reranker at
- * all. A decay boost and a fusion ranker cannot coexist on this build — the FunctionScore
- * replaces the fusion (probe 7) — so that combination is rendered as exactly that.
+ * The `ranker=` argument for the transcript, from the same plan as `rankerParam`; null when
+ * the request carries no reranker at all.
  */
-export function pyRanker(o: { fusion?: Fusion; alpha?: number; boost?: Boost | null; hybrid: boolean }, now: Date): string | null {
-  const fusion = o.hybrid
-    ? o.fusion === "rrf" ? "RRFRanker(60)" : `WeightedRanker(${pyNum(o.alpha ?? 0.6)}, ${pyNum(1 - (o.alpha ?? 0.6))}, norm_score=True)`
-    : null;
-  const decay = o.boost ? pyDecayFunction(o.boost, now) : null;
-  if (decay && fusion) return `FunctionScore(functions=[${decay}])  # replaces ${fusion} — one reranker per request`;
-  if (decay) return `FunctionScore(functions=[${decay}])`;
-  return fusion;
+export function pyRanker(o: RankerOpts): string | null {
+  const plan = rankerPlan(o);
+  if (plan.boost != null) {
+    const fns = [...(plan.fusion ? [fusionFunction(plan.fusion, o.alpha)] : []), boostFunction(plan.boost)];
+    return `FunctionScore(functions=[${fns.map((f) => pyFunction(f as any)).join(", ")}])`;
+  }
+  // Weighted RRF has no RRFRanker argument for weights: pymilvus takes it as an rrf Function.
+  if (plan.fusion === "rrf") return CAPS.rrfWeights ? pyFunction(fusionFunction("rrf", o.alpha) as any) : "RRFRanker(60)";
+  if (plan.fusion === "weighted") return `WeightedRanker(${pyNum(o.alpha)}, ${pyNum(1 - o.alpha)}, norm_score=True)`;
+  return null;
 }

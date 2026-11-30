@@ -1,6 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type {
-  Boost,
   Diagnostics,
   Facets,
   FacetsResponse,
@@ -11,8 +10,11 @@ import type {
   SearchRequest,
   SortKey,
 } from "./lib/types";
-import { PAGE_SIZE, POOL_SIZE, DEFAULT_HYBRID_ALPHA } from "./lib/config";
+import { PAGE_SIZE, POOL_SIZE, DEFAULT_HYBRID_ALPHA, DEFAULT_RRF_ALPHA } from "./lib/config";
 import { fetchFacets, loadFacets, search } from "./lib/searchClient";
+import { exclusivity } from "./lib/campaign";
+import { mergeRankedFacets } from "./lib/facetRows";
+import { createLatest } from "./lib/latest";
 import { Header } from "./components/Header";
 import { BlendSlider } from "./components/BlendSlider";
 import { SearchControls } from "./components/SearchControls";
@@ -58,6 +60,9 @@ export function App() {
   // separate from the static `facets` lists above. Feeds FilterPanel's live count/bounds
   // and the diagnostics panel's facet-aggregation section.
   const [liveFacets, setLiveFacets] = useState<FacetsResponse | null>(null);
+  // Search mode: brand/category values ranked over the search's own top 100 rows, carried
+  // on the search response — no `/api/facets` call while searching. No counts by design.
+  const [rankedFacets, setRankedFacets] = useState<{ brands: string[]; categories: string[] } | null>(null);
   const [query, setQuery] = useState(DEFAULT_QUERY); // search box text (not yet submitted)
   const [committedQuery, setCommittedQuery] = useState(DEFAULT_QUERY); // the submitted query that drives search
   const [filters, setFilters] = useState<Filters>({});
@@ -65,11 +70,16 @@ export function App() {
   // Dense/semantic blend (α): a global relevance preference that persists across queries,
   // "More like this", and clear — only sent (and shown) in search mode.
   const [alpha, setAlpha] = useState(DEFAULT_HYBRID_ALPHA);
+  // Weighted RRF keeps its own slider value (path weights [α, 1−α], 50:50 by default), so
+  // switching fusion never carries the weighted blend's 0.6 into RRF or back.
+  const [rrfAlpha, setRrfAlpha] = useState(DEFAULT_RRF_ALPHA);
   // Milvus 3.0 search controls — persist across queries like α, sent only in search mode.
   const [fusion, setFusion] = useState<Fusion>("weighted");
   const [synonyms, setSynonyms] = useState(true);
   const [groupByBrand, setGroupByBrand] = useState(false);
-  const [boost, setBoost] = useState<Boost | null>(null);
+  // Merchandising campaign weight: null = Off, 1 = tag only, > 1 boosts. A global
+  // preference like α — it persists across queries.
+  const [campaign, setCampaign] = useState<number | null>(null);
   const [page, setPage] = useState(0);
   const [nonce, setNonce] = useState(0);
 
@@ -96,6 +106,9 @@ export function App() {
   // (which would be stale — fixed at the render that started this effect run, not at response
   // time). The facets effect writes this the instant its response lands, before setLiveFacets.
   const facetsDebugRef = useRef<FacetsResponse["debug"] | undefined>(undefined);
+  // Ticket per facets-effect run: a browse /api/facets response that resolves after a later
+  // run (e.g. the user has since submitted a query) is dropped instead of applied.
+  const facetsLatest = useRef(createLatest()).current;
   const activeFilters = useMemo(() => countActive(filters), [filters]);
 
   useEffect(() => {
@@ -105,6 +118,7 @@ export function App() {
   // Live facet counts: refetch when the committed query or the filters change (not on
   // page/sort/blend changes). Best-effort — a failure just leaves the prior liveFacets.
   useEffect(() => {
+    const ticket = facetsLatest.next();
     if (similarTo) {
       // A similar-mode search never carries a facet aggregation — clear the ref so a
       // subsequent search effect run can't attach a stale query's facets to it.
@@ -112,8 +126,16 @@ export function App() {
       return;
     }
     const q = committedQuery.trim();
-    fetchFacets({ q: embedText.current || q || undefined, filters })
+    if (q !== "") {
+      // Search mode: the search response carries its own top-100 facets (one Milvus call
+      // per search). Clear the browse-mode counts so they can't linger beside them.
+      facetsDebugRef.current = undefined;
+      setLiveFacets(null);
+      return;
+    }
+    fetchFacets({ filters })
       .then((res) => {
+        if (!facetsLatest.isCurrent(ticket)) return; // superseded: search mode or newer filters
         // Write the ref synchronously, before setLiveFacets, so the search effect's `.then`
         // (which may resolve before or after this one) always reads the current query's
         // facets rather than a stale closure value.
@@ -124,10 +146,16 @@ export function App() {
       .catch(() => {});
   }, [committedQuery, filters, similarTo]);
 
+  // A new query forgets the remembered top-100 facet lists (mergeRankedFacets keeps them only
+  // across filter changes within one query).
+  useEffect(() => {
+    setRankedFacets(null);
+  }, [committedQuery]);
+
   // Reset to first page whenever the committed query, similar seed, filters, or sort change.
   useEffect(() => {
     setPage(0);
-  }, [committedQuery, similarTo, filters, sort, alpha, fusion, synonyms, groupByBrand, boost]);
+  }, [committedQuery, similarTo, filters, sort, alpha, rrfAlpha, fusion, synonyms, groupByBrand, campaign]);
 
   // Fetch on any input change. reqId guards against out-of-order responses.
   useEffect(() => {
@@ -159,7 +187,7 @@ export function App() {
           understand,
           // Blend/controls only apply to a real query search (BM25 needs query text); omit
           // for browse.
-          ...(rawQ !== "" ? { alpha, fusion, synonyms, groupByBrand, boost } : {}),
+          ...(rawQ !== "" ? { alpha: fusion === "rrf" ? rrfAlpha : alpha, fusion, synonyms, groupByBrand, campaign } : {}),
         };
     const started = performance.now();
     search(request)
@@ -168,6 +196,12 @@ export function App() {
         setResults(res.results);
         setTotal(res.total ?? null);
         setMode(res.mode);
+        // A deep search page carries no facets: keep the previous lists rather than blank them.
+        if (res.mode !== "search") setRankedFacets(null);
+        else if (res.facets) {
+          const next = { brands: res.facets.brands, categories: res.facets.categories };
+          setRankedFacets((prev) => mergeRankedFacets(prev, next, request.filters ?? {}));
+        }
         setDiag({
           request,
           response: res,
@@ -200,7 +234,7 @@ export function App() {
       .finally(() => {
         if (id === reqId.current) setLoading(false);
       });
-  }, [committedQuery, similarTo, filters, sort, alpha, fusion, synonyms, groupByBrand, boost, page, nonce]);
+  }, [committedQuery, similarTo, filters, sort, alpha, rrfAlpha, fusion, synonyms, groupByBrand, campaign, page, nonce]);
 
   const patch = (p: Partial<Filters>) => setFilters((prev) => ({ ...prev, ...p }));
   const clearFilters = () => {
@@ -260,13 +294,12 @@ export function App() {
   // The blend control is only meaningful in search mode (a committed query, not similarity).
   const showBlend = committedQuery.trim() !== "" && !similarTo;
 
-  // RRF fusion and a blended α (neither pure keyword nor pure semantic) both run two
-  // rerankers already — Milvus allows only one, so the decay boost can't stack on top.
-  // Purely client-side: mirrors the proxy's own α=0/α=1-only boost rule.
-  const hybrid = fusion === "rrf" || (alpha > 0 && alpha < 1);
-  const boostDisabledReason = hybrid
-    ? "Boost applies at the Keyword or Semantic extremes of the slider (Milvus runs one reranker per search)"
-    : undefined;
+  // A boosting campaign and One-per-brand can't share a request (Milvus refuses a boost
+  // with group_by); mirrors the proxy's effectiveGrouping rule.
+  const { groupDisabledReason, boostDisabledReason } = exclusivity(groupByBrand, campaign);
+  // Sale tags show whenever a campaign is selected (×1.0 tags without boosting) — search
+  // mode only, since browse and similar never carry the campaign.
+  const campaignActive = showBlend && campaign != null;
 
   const summary = () => {
     if (loading) return "Searching…";
@@ -296,17 +329,18 @@ export function App() {
         onSort={setSort}
         onOpenFilters={() => setDrawerOpen(true)}
         activeFilters={activeFilters}
-        alpha={alpha}
-        onAlpha={setAlpha}
+        alpha={fusion === "rrf" ? rrfAlpha : alpha}
+        onAlpha={fusion === "rrf" ? setRrfAlpha : setAlpha}
+        blendRrf={fusion === "rrf"}
         showBlend={showBlend}
-        blendDisabled={fusion === "rrf"}
         controls={
           <SearchControls
             fusion={fusion} onFusion={setFusion}
             synonyms={synonyms} onSynonyms={setSynonyms}
             groupByBrand={groupByBrand} onGroupByBrand={setGroupByBrand}
-            boost={boost} onBoost={setBoost}
+            campaign={campaign} onCampaign={setCampaign}
             boostDisabledReason={boostDisabledReason}
+            groupDisabledReason={groupDisabledReason}
           />
         }
       />
@@ -328,7 +362,7 @@ export function App() {
                 )}
               </div>
               {facets ? (
-                <FilterPanel facets={facets} filters={filters} onChange={patch} live={liveFacets} />
+                <FilterPanel facets={facets} filters={filters} onChange={patch} live={liveFacets} ranked={rankedFacets} />
               ) : (
                 <p className="text-sm text-faint">Loading filters…</p>
               )}
@@ -373,7 +407,7 @@ export function App() {
               <EmptyState query={committedQuery.trim()} />
             ) : (
               <>
-                <ProductGrid products={results} onMoreLikeThis={moreLikeThis} />
+                <ProductGrid products={results} onMoreLikeThis={moreLikeThis} campaignActive={campaignActive} />
                 <Pagination page={page} hasNext={hasNext} onPage={setPage} />
               </>
             )}
@@ -404,18 +438,23 @@ export function App() {
             <div className="flex-1 overflow-y-auto px-5 py-2">
               {showBlend && (
                 <div className="mb-4 flex flex-col gap-3 border-b border-line pb-4 pt-2">
-                  <BlendSlider alpha={alpha} onChange={setAlpha} disabled={fusion === "rrf"} />
+                  <BlendSlider
+                    alpha={fusion === "rrf" ? rrfAlpha : alpha}
+                    onChange={fusion === "rrf" ? setRrfAlpha : setAlpha}
+                    rrf={fusion === "rrf"}
+                  />
                   <SearchControls
                     fusion={fusion} onFusion={setFusion}
                     synonyms={synonyms} onSynonyms={setSynonyms}
                     groupByBrand={groupByBrand} onGroupByBrand={setGroupByBrand}
-                    boost={boost} onBoost={setBoost}
+                    campaign={campaign} onCampaign={setCampaign}
                     boostDisabledReason={boostDisabledReason}
+                    groupDisabledReason={groupDisabledReason}
                   />
                 </div>
               )}
               {facets && (
-                <FilterPanel facets={facets} filters={filters} onChange={patch} live={liveFacets} />
+                <FilterPanel facets={facets} filters={filters} onChange={patch} live={liveFacets} ranked={rankedFacets} />
               )}
             </div>
             <div className="flex gap-3 border-t border-line px-5 py-4">

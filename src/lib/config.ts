@@ -1,4 +1,4 @@
-import type { Boost, Fusion, SortKey } from "./types";
+import type { Fusion, SortKey } from "./types";
 
 export const PAGE_SIZE = 24;
 
@@ -12,6 +12,9 @@ export const POOL_SIZE = 250;
 // 0 = pure keyword/BM25, 1 = pure dense vector, in-between = weighted blend. Shared with
 // the server, which uses it when a request omits `alpha`.
 export const DEFAULT_HYBRID_ALPHA = 0.6;
+// Weighted RRF (Milvus 3.0.1+): the same slider sets the per-path weights [α, 1−α], dense
+// first. 50:50 by default — which ranks exactly like classic, unweighted RRF.
+export const DEFAULT_RRF_ALPHA = 0.5;
 
 export const REPO_URL = "https://github.com/simonhearne/vectordb-ecom-search-demo";
 
@@ -36,15 +39,6 @@ export const REVIEW_OPTIONS: { value: number; label: string }[] = [
 export const FUSION_OPTIONS: { key: Fusion; label: string }[] = [
   { key: "weighted", label: "Weighted" },
   { key: "rrf", label: "RRF" },
-];
-
-// NB: no "newest" entry here — TIMESTAMPTZ (first_seen) cannot be a decay reranker input.
-// The Boost type still carries the "newest" literal for other uses; the UI list omits it.
-export const BOOST_OPTIONS: { key: Boost | ""; label: string }[] = [
-  { key: "", label: "No boost" },
-  { key: "cheaper", label: "Boost cheaper" },
-  { key: "rated", label: "Boost better rated" },
-  { key: "popular", label: "Boost popular" },
 ];
 
 export const LISTED_OPTIONS: { value: number; label: string }[] = [

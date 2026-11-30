@@ -464,6 +464,48 @@ if (dec.ok) {
   ], reordered);
 }
 
+// ── 7b campaign boost: does a boost compose with fusion in ONE call? ─────────
+// The boost filter targets the products ranked 8th and 9th in a limit-10 baseline, so they
+// are inside the candidate window by construction; a ×5 boost must lift them into the top 5.
+// "The call succeeded" proves nothing here — the check is that both targets moved up.
+{
+  const boostOn = (pks) => ({ name: "campaign", type: "Rerank", params: { reranker: "boost", filter: `parent_asin in [${pks.map((p) => JSON.stringify(p)).join(", ")}]`, weight: 5 } });
+  const lifted = (targets) => (r) => r.length > 0 && targets.every((t) => r.some((x) => x.parent_asin === t));
+  const WEIGHTED_FN = { name: "fusion", type: "Rerank", params: { reranker: "weighted", weights: [0.6, 0.4], norm_score: true } };
+  const RRF_FN = { name: "fusion", type: "Rerank", params: { reranker: "rrf", k: 60 } };
+  const targetsFor = async (body) => (await call("entities/hybrid_search", { ...body, limit: 10 })).data.slice(7, 9).map((x) => x.parent_asin);
+
+  const wTargets = await targetsFor(H({}).body);
+  await probe(7, "boost with weighted fusion (functionScore [weighted, boost])", [
+    { label: "functionScore[weighted,boost]", ...H({ rerank: undefined, functionScore: { functions: [WEIGHTED_FN, boostOn(wTargets)] } }) },
+  ], lifted(wTargets));
+  const rTargets = await targetsFor(H({ rerank: { strategy: "rrf", params: { k: 60 } } }).body);
+  await probe(7, "boost with rrf fusion (functionScore [rrf, boost])", [
+    { label: "functionScore[rrf,boost]", ...H({ rerank: undefined, functionScore: { functions: [RRF_FN, boostOn(rTargets)] } }) },
+  ], lifted(rTargets));
+
+  // Expected refusals: report the server's own words, PASS only if a build starts accepting them.
+  const refusal = async (name, req) => {
+    const { text } = await rawCall(req.path, req.body);
+    let j = {}; try { j = JSON.parse(text); } catch {}
+    push(7, name, (j.code ?? 0) === 0 ? "PASS" : "FAIL", (j.code ?? 0) === 0 ? "accepted" : String(j.message ?? text).slice(0, 70));
+  };
+  await refusal("boost with group_by", S({ functionScore: { functions: [boostOn(wTargets)] }, groupingField: "store", groupSize: 1 }));
+  await refusal("rerank field + functionScore boost on hybrid", H({ functionScore: { functions: [boostOn(wTargets)] } }));
+}
+
+// ── 7c weighted RRF (3.0.1+; older builds silently ignore `weights`) ──────────
+// Observable effect, not "the call succeeded": weights [1, 0] must reproduce the dense
+// sub-search's own top 5, which classic RRF (both paths at weight 1) does not.
+{
+  const RRF = (params) => H({ rerank: { strategy: "rrf", params } });
+  const denseTop = ids((await call("entities/search", S({}).body)).data);
+  const classicTop = ids((await call("entities/hybrid_search", RRF({ k: 60 }).body)).data);
+  await probe(7, "weighted rrf (rerank params.weights)", [
+    { label: "weights:[1,0]", ...RRF({ k: 60, weights: [1, 0] }) },
+  ], (r) => r.length > 0 && ids(r) === denseTop && denseTop !== classicTop);
+}
+
 // ── 8 dates ───────────────────────────────────────────────────────────────────
 await probe(8, "TIMESTAMPTZ filter + output", [
   { label: "ISO literal", ...S({ filter: "first_seen > ISO '2026-08-01T00:00:00Z'", outputFields: ["parent_asin", "first_seen"] }) },
