@@ -10,7 +10,7 @@ import type {
   SearchRequest,
   SortKey,
 } from "./lib/types";
-import { PAGE_SIZE, POOL_SIZE, DEFAULT_HYBRID_ALPHA } from "./lib/config";
+import { PAGE_SIZE, POOL_SIZE, DEFAULT_HYBRID_ALPHA, DEFAULT_RRF_ALPHA } from "./lib/config";
 import { fetchFacets, loadFacets, search } from "./lib/searchClient";
 import { exclusivity } from "./lib/campaign";
 import { mergeRankedFacets } from "./lib/facetRows";
@@ -70,6 +70,9 @@ export function App() {
   // Dense/semantic blend (α): a global relevance preference that persists across queries,
   // "More like this", and clear — only sent (and shown) in search mode.
   const [alpha, setAlpha] = useState(DEFAULT_HYBRID_ALPHA);
+  // Weighted RRF keeps its own slider value (path weights [α, 1−α], 50:50 by default), so
+  // switching fusion never carries the weighted blend's 0.6 into RRF or back.
+  const [rrfAlpha, setRrfAlpha] = useState(DEFAULT_RRF_ALPHA);
   // Milvus 3.0 search controls — persist across queries like α, sent only in search mode.
   const [fusion, setFusion] = useState<Fusion>("weighted");
   const [synonyms, setSynonyms] = useState(true);
@@ -152,7 +155,7 @@ export function App() {
   // Reset to first page whenever the committed query, similar seed, filters, or sort change.
   useEffect(() => {
     setPage(0);
-  }, [committedQuery, similarTo, filters, sort, alpha, fusion, synonyms, groupByBrand, campaign]);
+  }, [committedQuery, similarTo, filters, sort, alpha, rrfAlpha, fusion, synonyms, groupByBrand, campaign]);
 
   // Fetch on any input change. reqId guards against out-of-order responses.
   useEffect(() => {
@@ -184,7 +187,7 @@ export function App() {
           understand,
           // Blend/controls only apply to a real query search (BM25 needs query text); omit
           // for browse.
-          ...(rawQ !== "" ? { alpha, fusion, synonyms, groupByBrand, campaign } : {}),
+          ...(rawQ !== "" ? { alpha: fusion === "rrf" ? rrfAlpha : alpha, fusion, synonyms, groupByBrand, campaign } : {}),
         };
     const started = performance.now();
     search(request)
@@ -231,7 +234,7 @@ export function App() {
       .finally(() => {
         if (id === reqId.current) setLoading(false);
       });
-  }, [committedQuery, similarTo, filters, sort, alpha, fusion, synonyms, groupByBrand, campaign, page, nonce]);
+  }, [committedQuery, similarTo, filters, sort, alpha, rrfAlpha, fusion, synonyms, groupByBrand, campaign, page, nonce]);
 
   const patch = (p: Partial<Filters>) => setFilters((prev) => ({ ...prev, ...p }));
   const clearFilters = () => {
@@ -326,10 +329,10 @@ export function App() {
         onSort={setSort}
         onOpenFilters={() => setDrawerOpen(true)}
         activeFilters={activeFilters}
-        alpha={alpha}
-        onAlpha={setAlpha}
+        alpha={fusion === "rrf" ? rrfAlpha : alpha}
+        onAlpha={fusion === "rrf" ? setRrfAlpha : setAlpha}
+        blendRrf={fusion === "rrf"}
         showBlend={showBlend}
-        blendDisabled={fusion === "rrf"}
         controls={
           <SearchControls
             fusion={fusion} onFusion={setFusion}
@@ -435,7 +438,11 @@ export function App() {
             <div className="flex-1 overflow-y-auto px-5 py-2">
               {showBlend && (
                 <div className="mb-4 flex flex-col gap-3 border-b border-line pb-4 pt-2">
-                  <BlendSlider alpha={alpha} onChange={setAlpha} disabled={fusion === "rrf"} />
+                  <BlendSlider
+                    alpha={fusion === "rrf" ? rrfAlpha : alpha}
+                    onChange={fusion === "rrf" ? setRrfAlpha : setAlpha}
+                    rrf={fusion === "rrf"}
+                  />
                   <SearchControls
                     fusion={fusion} onFusion={setFusion}
                     synonyms={synonyms} onSynonyms={setSynonyms}

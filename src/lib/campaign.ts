@@ -24,7 +24,7 @@ export const CAMPAIGN: { name: string; brands: readonly string[] } = {
 export const CAMPAIGN_WEIGHTS: readonly number[] = [1, 1.1, 1.2, 1.5];
 
 export const CAMPAIGN_OPTIONS: { value: number | null; label: string }[] = [
-  { value: null, label: "Off" },
+  { value: null, label: "Sales campaign" }, // Off: the closed select names the control
   { value: 1, label: "Campaign ×1.0 (tag only)" },
   { value: 1.1, label: "Campaign ×1.1" },
   { value: 1.2, label: "Campaign ×1.2" },

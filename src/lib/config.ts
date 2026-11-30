@@ -12,6 +12,9 @@ export const POOL_SIZE = 250;
 // 0 = pure keyword/BM25, 1 = pure dense vector, in-between = weighted blend. Shared with
 // the server, which uses it when a request omits `alpha`.
 export const DEFAULT_HYBRID_ALPHA = 0.6;
+// Weighted RRF (Milvus 3.0.1+): the same slider sets the per-path weights [α, 1−α], dense
+// first. 50:50 by default — which ranks exactly like classic, unweighted RRF.
+export const DEFAULT_RRF_ALPHA = 0.5;
 
 export const REPO_URL = "https://github.com/simonhearne/vectordb-ecom-search-demo";
 

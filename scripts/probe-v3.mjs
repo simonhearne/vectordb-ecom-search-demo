@@ -494,6 +494,18 @@ if (dec.ok) {
   await refusal("rerank field + functionScore boost on hybrid", H({ functionScore: { functions: [boostOn(wTargets)] } }));
 }
 
+// ── 7c weighted RRF (3.0.1+; older builds silently ignore `weights`) ──────────
+// Observable effect, not "the call succeeded": weights [1, 0] must reproduce the dense
+// sub-search's own top 5, which classic RRF (both paths at weight 1) does not.
+{
+  const RRF = (params) => H({ rerank: { strategy: "rrf", params } });
+  const denseTop = ids((await call("entities/search", S({}).body)).data);
+  const classicTop = ids((await call("entities/hybrid_search", RRF({ k: 60 }).body)).data);
+  await probe(7, "weighted rrf (rerank params.weights)", [
+    { label: "weights:[1,0]", ...RRF({ k: 60, weights: [1, 0] }) },
+  ], (r) => r.length > 0 && ids(r) === denseTop && denseTop !== classicTop);
+}
+
 // ── 8 dates ───────────────────────────────────────────────────────────────────
 await probe(8, "TIMESTAMPTZ filter + output", [
   { label: "ISO literal", ...S({ filter: "first_seen > ISO '2026-08-01T00:00:00Z'", outputFields: ["parent_asin", "first_seen"] }) },

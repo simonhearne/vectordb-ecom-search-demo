@@ -53,6 +53,9 @@ describe("CAMPAIGN_OPTIONS", () => {
   it("offers Off plus the four weights, in order", () => {
     expect(CAMPAIGN_OPTIONS.map((o) => o.value)).toEqual([null, 1, 1.1, 1.2, 1.5]);
   });
+  it("labels Off as the control's name, so the closed select says what it is", () => {
+    expect(CAMPAIGN_OPTIONS[0]).toEqual({ value: null, label: "Sales campaign" });
+  });
 });
 
 describe("exclusivity", () => {

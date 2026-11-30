@@ -214,8 +214,11 @@ the resolved blend. NB: "More like this" keeps its own separate `text_vec + imag
 blend (below) — α does not apply there.
 
 Milvus 3.0 adds two more search-mode knobs on top of the α dispatch above: **Fusion**
-(Weighted, using α as above, or **RRF** — `rerank:{strategy:"rrf",params:{k:60}}`, α ignored
-and the slider disabled) and **Synonyms** (default on: BM25 sub-searches run against
+(Weighted, using α as above, or **weighted RRF** — `rerank:{strategy:"rrf",params:{k:60,
+weights:[α,1−α]}}`, dense first; the same slider sets the path weights, with its own state
+defaulting to **50:50** (`DEFAULT_RRF_ALPHA`), which ranks exactly like classic RRF. Weighted
+RRF needs Milvus 3.0.1+ — older builds silently ignore `weights` — so it is gated by
+`CAPS.rrfWeights`, probe 7c) and **Synonyms** (default on: BM25 sub-searches run against
 `text_syn_sparse`; off switches to plain `text_sparse`). See "Milvus 3.0 features" below for
 how the **Campaign** boost rides alongside fusion.
 
@@ -275,8 +278,9 @@ hopes":
   N*1000)` against the 40-city table; cards show "Ships from {store_city}".
 - **Synonyms** toggle — swaps the BM25 sparse field between `text_syn_sparse` and
   `text_sparse`.
-- **Fusion**: Weighted / RRF — `rerank:{strategy:"rrf",params:{k:60}}` vs. the existing
-  weighted blend; RRF disables the α slider.
+- **Fusion**: Weighted / RRF — weighted RRF `rerank:{strategy:"rrf",params:{k:60,weights:[α,1−α]}}`
+  vs. the existing weighted blend. Under RRF the slider sets the path weights (its own value,
+  default 50:50; label "RRF 50:50"). "More like this" keeps classic, unweighted RRF.
 - **One per brand** — `groupingField:"store", groupSize:1`; works on both plain search and
   hybrid search.
 - **Campaign** (merchandising): Off / ×1.0 (tag only) / ×1.1 / ×1.2 / ×1.5 — a `functionScore`

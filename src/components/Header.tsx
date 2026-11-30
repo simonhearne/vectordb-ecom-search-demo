@@ -124,7 +124,7 @@ export function Header({
   alpha,
   onAlpha,
   showBlend,
-  blendDisabled,
+  blendRrf,
   controls,
 }: {
   query: string;
@@ -138,7 +138,7 @@ export function Header({
   alpha: number;
   onAlpha: (a: number) => void;
   showBlend: boolean;
-  blendDisabled?: boolean;
+  blendRrf?: boolean; // the slider sets RRF path weights rather than the weighted blend
   controls?: React.ReactNode;
 }) {
   return (
@@ -180,7 +180,7 @@ export function Header({
 
         {showBlend && (
           <div className="mt-2 hidden items-center gap-4 md:flex">
-            <div className="w-44"><BlendSlider alpha={alpha} onChange={onAlpha} disabled={blendDisabled} /></div>
+            <div className="w-44"><BlendSlider alpha={alpha} onChange={onAlpha} rrf={blendRrf} /></div>
             {controls}
           </div>
         )}

@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
 
 // A compact controlled slider for the dense/semantic blend (α ∈ [0,1]). 0 = pure keyword
-// (BM25), 1 = pure semantic (dense vector), in-between = weighted hybrid.
+// (BM25), 1 = pure semantic (dense vector), in-between = weighted hybrid. Under RRF it sets
+// the per-path weights [α, 1−α] (weighted RRF), labelled as such.
 //
 // A native <input type=range>'s React onChange fires on every step during a drag, which
 // would refetch on each intermediate value. So we hold a *local* visual value while the
@@ -12,11 +13,13 @@ export function BlendSlider({
   onChange,
   className = "",
   disabled = false,
+  rrf = false,
 }: {
   alpha: number;
   onChange: (a: number) => void;
   className?: string;
   disabled?: boolean;
+  rrf?: boolean;
 }) {
   const [local, setLocal] = useState(alpha);
   const [dragging, setDragging] = useState(false);
@@ -36,7 +39,11 @@ export function BlendSlider({
       <div className="flex items-center justify-between">
         <span className="eyebrow">Relevance blend</span>
         <span className="text-xs font-medium tabular-nums text-muted">
-          {disabled ? "rank fusion" : `${Math.round(local * 100)}% semantic`}
+          {disabled
+            ? "rank fusion"
+            : rrf
+              ? `RRF ${Math.round(local * 100)}:${100 - Math.round(local * 100)}`
+              : `${Math.round(local * 100)}% semantic`}
         </span>
       </div>
       <input

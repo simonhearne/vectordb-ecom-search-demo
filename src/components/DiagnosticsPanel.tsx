@@ -60,7 +60,9 @@ export function DiagnosticsPanel({ diag }: { diag: Diagnostics }) {
                 d?.strategy
                   ? d.strategy === "weighted"
                     ? `weighted (α=${(d.alpha ?? 0).toFixed(2)})`
-                    : d.strategy
+                    : d.strategy === "rrf" && d.alpha !== undefined
+                      ? `rrf (weights ${(d.alpha).toFixed(2)} : ${(1 - d.alpha).toFixed(2)})`
+                      : d.strategy
                   : "—"
               }
             />

@@ -11,7 +11,7 @@ import type {
   SearchResponse,
   SortKey,
 } from "../../src/lib/types";
-import { DEFAULT_HYBRID_ALPHA } from "../../src/lib/config";
+import { resolveAlpha } from "../../src/lib/blend";
 import { compileFilter, dateCutoffIso, esc, extractPhrase } from "../../src/lib/filter";
 import type { QueryMode } from "./rest";
 import {
@@ -436,10 +436,7 @@ function canonicalFilters(f: Filters = {}): Record<string, unknown> {
 // Reduce a request to its determinant fields, applying the same defaults/clamping the
 // handler uses, so equivalent requests collide on one cache entry.
 function normalizeForKey(body: SearchRequest): Record<string, unknown> {
-  const alpha = Math.min(
-    1,
-    Math.max(0, typeof body.alpha === "number" ? body.alpha : DEFAULT_HYBRID_ALPHA),
-  );
+  const alpha = resolveAlpha(body.alpha, body.fusion === "rrf" ? "rrf" : "weighted");
   const limit = Math.min(Math.max(1, Math.floor(body.limit ?? 24)), MAX_LIMIT);
   return {
     q: (body.q ?? "").trim(),
@@ -541,7 +538,8 @@ async function runSearch(env: Env, body: SearchRequest): Promise<Response> {
     // it (`orderByFields` exists only on `entities/query`), so resolve it up front.
     const mode: QueryMode = seedId ? "similar" : rawQ ? "search" : "browse";
     // Dense/semantic weight for hybrid search: 0 = pure BM25, 1 = pure dense. Clamp to [0,1].
-    const alpha = Math.min(1, Math.max(0, typeof body.alpha === "number" ? body.alpha : DEFAULT_HYBRID_ALPHA));
+    // Dense weight for whichever fusion runs: weighted α, or the RRF path weights [α, 1−α].
+    const alpha = resolveAlpha(body.alpha, body.fusion === "rrf" ? "rrf" : "weighted");
     // How the two sub-searches are fused when both run: weighted (α-tunable) or RRF.
     const fusion: Fusion = body.fusion === "rrf" ? "rrf" : "weighted";
     // Lexical field: the synonym-expanded analyzer by default ("tablet" also matches iPad),

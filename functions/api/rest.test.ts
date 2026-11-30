@@ -15,6 +15,7 @@ import {
   pyOrderBy,
   pyRanker,
   rankerParam,
+  rrfRerank,
 } from "./rest";
 
 describe("nativeOrderByFields", () => {
@@ -97,10 +98,18 @@ describe("rankerParam", () => {
     expect(p.functionScore.functions[0].params).toEqual(W);
     expect(p.functionScore.functions[1]).toEqual(boostFunction(1.2));
   });
-  it("rrf hybrid ×1.5: [rrf k=60, boost]", () => {
+  it("rrf hybrid, no campaign: weighted RRF in the rerank field, dense weight first", () =>
+    expect(rankerParam({ mode: "search", hybrid: true, fusion: "rrf", alpha: 0.5, campaign: null })).toEqual({
+      rerank: { strategy: "rrf", params: { k: 60, weights: [0.5, 0.5] } },
+    }));
+  it("rrf weights are rounded, so 1 - 0.7 is sent as 0.3", () => {
+    const p = rankerParam({ mode: "search", hybrid: true, fusion: "rrf", alpha: 0.7, campaign: null }) as any;
+    expect(p.rerank.params.weights).toEqual([0.7, 0.3]);
+  });
+  it("rrf hybrid ×1.5: [rrf k=60 with weights, boost]", () => {
     const p = rankerParam({ mode: "search", hybrid: true, fusion: "rrf", alpha: 0.6, campaign: 1.5 }) as any;
     expect(p.rerank).toBeUndefined();
-    expect(p.functionScore.functions[0].params).toEqual({ reranker: "rrf", k: 60 });
+    expect(p.functionScore.functions[0].params).toEqual({ reranker: "rrf", k: 60, weights: [0.6, 0.4] });
     expect(p.functionScore.functions[1]).toEqual(boostFunction(1.5));
   });
   it("campaign is ignored outside search mode", () =>
@@ -139,8 +148,13 @@ describe("pyRanker", () => {
     expect(s).toMatch(/^FunctionScore\(/);
     expect(s).not.toContain('"reranker": "weighted"');
   });
-  it("keeps WeightedRanker / RRFRanker(60) without a campaign", () => {
-    expect(pyRanker({ mode: "search", hybrid: true, fusion: "rrf", alpha: 0.6, campaign: null })).toBe("RRFRanker(60)");
+  it("renders weighted RRF as an rrf Function carrying its weights", () => {
+    const s = pyRanker({ mode: "search", hybrid: true, fusion: "rrf", alpha: 0.5, campaign: null })!;
+    expect(s).toMatch(/^Function\(/);
+    expect(s).toContain('"reranker": "rrf"');
+    expect(s).toContain('"weights": [0.5, 0.5]');
+  });
+  it("keeps WeightedRanker without a campaign", () => {
     expect(pyRanker({ mode: "search", hybrid: true, fusion: "weighted", alpha: 0.6, campaign: 1 })).toContain("WeightedRanker(0.6, 0.4");
   });
   it("is null for single-field with no boost", () =>
@@ -168,5 +182,17 @@ describe("CAPS (post-upgrade, build 2026-11-23)", () => {
   });
   it("prefix-ordered grouped counts are exact since 3.0.4 (milvus#52067)", () => {
     expect(CAPS.aggregationPrefixOrderExact).toBe(true);
+  });
+});
+
+describe("rrfRerank", () => {
+  it("is classic RRF with no weights (More like this keeps it)", () => {
+    expect(rrfRerank()).toEqual({ rerank: { strategy: "rrf", params: { k: 60 } } });
+  });
+});
+
+describe("CAPS: weighted RRF", () => {
+  it("rrf weights take effect on this build (3.0.1+; older builds silently ignore them)", () => {
+    expect(CAPS.rrfWeights).toBe(true);
   });
 });

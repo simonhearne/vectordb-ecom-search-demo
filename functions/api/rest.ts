@@ -111,6 +111,7 @@ export const CAPS = {
   boostWithRrfFusion: true,   // probe 7b: functionScore [rrf fn, boost fn] on hybrid_search
   boostWithGroupBy: false,    // probe 7b: "don't support use segment scorer with group_by or search_iterator"
   boostWithRerankField: false, // probe 7b: `rerank` + functionScore boost → "rerankMeta is nil" — put fusion inside functionScore
+  rrfWeights: true,           // probe 7c: rrf params.weights (one per sub-search, 0..1) reorder the fusion; 3.0.1+ (older builds ignore them)
   timestamptzFilter: true,    // probe 8: first_seen > ISO '...'; output is an ISO-8601 string
   geoStDWithin: true,         // probe 9: st_dwithin(store_location, 'POINT (lon lat)', metres)
   rrfHybrid: true,            // probe 10: rerank {strategy:"rrf", params:{k}}
@@ -227,7 +228,13 @@ export const highlighterParam = (_on: boolean): Record<string, unknown> => ({});
 
 export const weightedRerank = (alpha: number) =>
   ({ rerank: { strategy: "weighted", params: { weights: [alpha, 1 - alpha], norm_score: true } } });
-export const rrfRerank = () => ({ rerank: { strategy: "rrf", params: { k: 60 } } });
+/** Per-path RRF weights [α, 1−α] (dense first), or none on a build without weighted RRF. */
+const rrfWeights = (alpha: number): { weights?: number[] } =>
+  CAPS.rrfWeights ? { weights: [Number(alpha.toFixed(4)), Number((1 - alpha).toFixed(4))] } : {};
+
+/** RRF fusion; weighted by α when given (search), classic when not ("More like this"). */
+export const rrfRerank = (alpha?: number) =>
+  ({ rerank: { strategy: "rrf", params: { k: 60, ...(alpha === undefined ? {} : rrfWeights(alpha)) } } });
 
 // --- campaign boost --------------------------------------------------------------------
 
@@ -245,7 +252,7 @@ export const boostFunction = (weight: number): Record<string, unknown> => ({
 const fusionFunction = (fusion: Fusion, alpha: number): Record<string, unknown> => ({
   name: "fusion",
   type: "Rerank",
-  params: fusion === "rrf" ? { reranker: "rrf", k: 60 } : { reranker: "weighted", weights: [alpha, 1 - alpha], norm_score: true },
+  params: fusion === "rrf" ? { reranker: "rrf", k: 60, ...rrfWeights(alpha) } : { reranker: "weighted", weights: [alpha, 1 - alpha], norm_score: true },
 });
 
 export type RankerOpts = { mode: QueryMode; hybrid: boolean; fusion: Fusion; alpha: number; campaign: number | null };
@@ -274,7 +281,7 @@ export function rankerParam(o: RankerOpts): Record<string, unknown> {
     const functions = [...(plan.fusion ? [fusionFunction(plan.fusion, o.alpha)] : []), boostFunction(plan.boost)];
     return { [REST_NAMES.decayStyle]: { functions } };
   }
-  if (plan.fusion === "rrf") return rrfRerank();
+  if (plan.fusion === "rrf") return rrfRerank(o.alpha);
   if (plan.fusion === "weighted") return weightedRerank(o.alpha);
   return {};
 }
@@ -323,7 +330,8 @@ export function pyRanker(o: RankerOpts): string | null {
     const fns = [...(plan.fusion ? [fusionFunction(plan.fusion, o.alpha)] : []), boostFunction(plan.boost)];
     return `FunctionScore(functions=[${fns.map((f) => pyFunction(f as any)).join(", ")}])`;
   }
-  if (plan.fusion === "rrf") return "RRFRanker(60)";
+  // Weighted RRF has no RRFRanker argument for weights: pymilvus takes it as an rrf Function.
+  if (plan.fusion === "rrf") return CAPS.rrfWeights ? pyFunction(fusionFunction("rrf", o.alpha) as any) : "RRFRanker(60)";
   if (plan.fusion === "weighted") return `WeightedRanker(${pyNum(o.alpha)}, ${pyNum(1 - o.alpha)}, norm_score=True)`;
   return null;
 }
